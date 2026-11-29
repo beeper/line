@@ -64,8 +64,9 @@ type Manager struct {
 
 	latestGroupKey map[string]int // chatMid -> latest groupKeyId
 	// groupSpecVersion maps chatMid -> specVersion of the latest group key
-	groupSpecVersion      map[string]int
-	decryptedGroupSenders map[int]struct{}
+	groupSpecVersion         map[string]int
+	decryptedGroupSenders    map[int]struct{}
+	decryptedGroupKeySenders map[groupKeyRef]map[int]struct{}
 
 	groupKeyLRU        []groupKeyRef
 	groupNativeObjects int
@@ -103,7 +104,8 @@ func NewManagerWithRunner(r *gen.Runner) *Manager {
 		groupSpecVersion:     make(map[string]int),
 		groupKeyErrors:       make(map[groupKeyRef]error),
 
-		decryptedGroupSenders: make(map[int]struct{}),
+		decryptedGroupSenders:    make(map[int]struct{}),
+		decryptedGroupKeySenders: make(map[groupKeyRef]map[int]struct{}),
 	}
 }
 
@@ -125,6 +127,7 @@ func (m *Manager) Close() {
 	m.groupKeys = nil
 	m.groupSessionChannels = nil
 	m.decryptedGroupSenders = nil
+	m.decryptedGroupKeySenders = nil
 	m.latestGroupKey = nil
 	m.groupSpecVersion = nil
 	m.groupKeyLRU = nil
@@ -669,6 +672,7 @@ func (m *Manager) evictGroupKeysLocked() error {
 			delete(m.groupKeys, ref.chatMid)
 		}
 		delete(m.groupSessionChannels[ref.chatMid], ref.groupKeyID)
+		delete(m.decryptedGroupKeySenders, ref)
 		if len(m.groupSessionChannels[ref.chatMid]) == 0 {
 			delete(m.groupSessionChannels, ref.chatMid)
 		}
@@ -772,24 +776,46 @@ func (m *Manager) DecryptGroupMessage(msg *line.Message, chatMid string) (string
 			if m.decryptedGroupSenders != nil {
 				m.decryptedGroupSenders[senderKeyID] = struct{}{}
 			}
+			if m.decryptedGroupKeySenders != nil && m.groupKeys[chatMid][groupKeyID] != 0 {
+				ref := groupKeyRef{chatMid, groupKeyID}
+				if m.decryptedGroupKeySenders[ref] == nil {
+					m.decryptedGroupKeySenders[ref] = make(map[int]struct{})
+				}
+				m.decryptedGroupKeySenders[ref][senderKeyID] = struct{}{}
+			}
 			m.mu.Unlock()
 		}
 	}
 	return pt, groupKeyID, err
 }
 
-func (m *Manager) HasDecryptedGroupSender(msg *line.Message) bool {
+type GroupDecryptHistory struct {
+	SenderDecrypted             bool
+	SenderDecryptedWithGroupKey bool
+	GroupKeySendersDecrypted    int
+	LatestGroupKeyID            int
+}
+
+func (m *Manager) GroupDecryptHistory(msg *line.Message, chatMid string) (hist GroupDecryptHistory) {
 	if len(msg.Chunks) < 5 {
-		return false
+		return
 	}
 	senderKeyID, err := DecodeKeyID(msg.Chunks[len(msg.Chunks)-2])
 	if err != nil {
-		return false
+		return
+	}
+	groupKeyID, err := DecodeKeyID(msg.Chunks[len(msg.Chunks)-1])
+	if err != nil {
+		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, ok := m.decryptedGroupSenders[senderKeyID]
-	return ok
+	_, hist.SenderDecrypted = m.decryptedGroupSenders[senderKeyID]
+	senders := m.decryptedGroupKeySenders[groupKeyRef{chatMid, groupKeyID}]
+	_, hist.SenderDecryptedWithGroupKey = senders[senderKeyID]
+	hist.GroupKeySendersDecrypted = len(senders)
+	hist.LatestGroupKeyID = m.latestGroupKey[chatMid]
+	return
 }
 
 func (m *Manager) decryptGroupMessage(msg *line.Message, chatMid string) (string, int, error) {
