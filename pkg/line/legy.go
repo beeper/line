@@ -224,7 +224,7 @@ func (c *Client) callThrift(
 		_, reply, err = thrift.ReadCompactReply(respBody)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("decode %s response (status=%d len=%d): %w", method, resp.StatusCode, len(respBody), err)
+		return nil, fmt.Errorf("decode %s response (len=%d): %w", method, len(respBody), err)
 	}
 
 	if !reply.Has(0) && reply.Has(1) {
