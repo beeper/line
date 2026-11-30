@@ -1016,13 +1016,6 @@ func shouldPreserveExistingE2EEKeys(exportedKeys bool, existing *UserLoginMetada
 	return !exportedKeys && existing != nil && len(existing.ExportedKeyMap) > 0 && !existing.ForceFullE2EELogin
 }
 
-func loginSecureDataID(meta *UserLoginMetadata, fallback string) string {
-	if meta.Mid != "" {
-		return meta.Mid
-	}
-	return fallback
-}
-
 func (ll *LineEmailLogin) fetchLoginKeys(res *line.LoginResult, meta *UserLoginMetadata, client *line.Client) (*e2ee.Manager, error) {
 	if res.EncryptedKeyChain == "" || res.E2EEPublicKey == "" {
 		return nil, nil

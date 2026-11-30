@@ -95,7 +95,7 @@ func ReadMoreCompact(data []byte) (Struct, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tmc: string table size: %w", err)
 	}
-	if tableSize*17 > uint64(len(r.data)-r.pos) {
+	if tableSize > uint64(len(r.data)-r.pos)/17 {
 		return nil, fmt.Errorf("tmc: string table size %d exceeds payload", tableSize)
 	}
 	r.stringTable = make([]string, 0, tableSize)

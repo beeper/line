@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -175,10 +173,6 @@ func (m *Manager) MyPublicKey() (rawID int, pubB64 string, err error) {
 	return m.myRawKeyID, m.myPublicB64, nil
 }
 
-func (m *Manager) InitStorage(wrappedNonce, kdf1, kdf2 string) error {
-	return m.runner.StorageInit(wrappedNonce, kdf1, kdf2)
-}
-
 func (m *Manager) LoadMyKey(b64Key string) error {
 	m.mu.Lock()
 	if err := m.errLocked(); err != nil {
@@ -272,44 +266,6 @@ func (m *Manager) LoadMyKeyFromExportedMap(exported map[string]string) error {
 		raw[k] = v
 	}
 	return m.LoadMyKeyFromSecureData(map[string]any{"exportedKeyMap": raw})
-}
-
-func (m *Manager) DecryptSecureBlob(b64Cipher string) (map[string]any, error) {
-	pt, err := m.runner.StorageDecrypt(b64Cipher)
-	if err != nil {
-		return nil, err
-	}
-	var out map[string]any
-	if err := json.Unmarshal([]byte(pt), &out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (m *Manager) EncryptSecureBlob(data map[string]any) (string, error) {
-	buf, err := json.Marshal(data)
-	if err != nil {
-		return "", err
-	}
-	return m.runner.StorageEncrypt(string(buf))
-}
-
-func (m *Manager) LoadSecureDataFromFile(id string) (map[string]any, error) {
-	path := filepath.Join("data", fmt.Sprintf("lcs_secure_%s.json", id))
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return m.DecryptSecureBlob(strings.TrimSpace(string(b)))
-}
-
-func (m *Manager) SaveSecureDataToFile(id string, data map[string]any) error {
-	ct, err := m.EncryptSecureBlob(data)
-	if err != nil {
-		return err
-	}
-	path := filepath.Join("data", fmt.Sprintf("lcs_secure_%s.json", id))
-	return os.WriteFile(path, []byte(ct), 0o600)
 }
 
 func (m *Manager) InitFromLoginKeyChain(serverPubB64, encryptedKeyChainB64 string) (map[string]string, error) {

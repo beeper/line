@@ -169,20 +169,6 @@ func (r *Runner) RegistrationKeyRelease(keyID int) error {
 	return nil
 }
 
-func (r *Runner) StorageInit(_, _, _ string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.failure
-}
-
-func (r *Runner) StorageDecrypt(ciphertext string) (string, error) {
-	return "", errors.New("LTSM white-box storage is not supported on LEGY protocol")
-}
-
-func (r *Runner) StorageEncrypt(plaintext string) (string, error) {
-	return "", errors.New("LTSM white-box storage is not supported on LEGY protocol")
-}
-
 func encodeExportedKey(version, rawKeyID int, priv, pub []byte) string {
 	var buf [exportedKeySize]byte
 	copy(buf[0:4], exportedKeyMagic)

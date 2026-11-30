@@ -14,13 +14,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/net/http2"
-
 	"github.com/beeper/line/pkg/thrift"
 )
 
 var sseHTTPClient = &http.Client{
-	Transport: &http2.Transport{},
+	Transport: &http.Transport{
+		ForceAttemptHTTP2: true,
+	},
 }
 
 var ErrSSEIdleTimeout = errors.New("SSE idle timeout")
@@ -57,18 +57,24 @@ func IsSSEIdleTimeout(err error) bool {
 }
 
 func NewSSETalkException(data string) error {
-	var exception map[string]any
-	if err := json.Unmarshal([]byte(data), &exception); err != nil || exception == nil {
+	var parsed struct {
+		Name   string `json:"name"`
+		Code   *int   `json:"code"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(data), &parsed); err != nil || parsed.Code == nil {
 		return fmt.Errorf("SSE talkException: %s", data)
 	}
-	if _, ok := exception["name"]; !ok {
-		exception["name"] = "TalkException"
+	name := parsed.Name
+	if name == "" {
+		name = "TalkException"
 	}
-	body, err := json.Marshal(map[string]any{"code": 10051, "message": "RESPONSE_ERROR", "data": exception})
-	if err != nil {
-		return fmt.Errorf("SSE talkException: %s", data)
+	return &TalkExceptionError{
+		Service: name,
+		Method:  "sync",
+		Code:    *parsed.Code,
+		Reason:  parsed.Reason,
 	}
-	return fmt.Errorf("SSE talkException: %s", body)
 }
 
 type SyncResponse struct {
@@ -354,7 +360,7 @@ func (c *Client) ListenSSE(ctx context.Context, localRev int64, callback func(ev
 
 			parsed, decErr := decodePushSyncPayload(chunk)
 			if decErr != nil {
-				continue
+				return fmt.Errorf("decode push sync payload: %w", decErr)
 			}
 
 			if !parsed.Has(0) && parsed.Has(1) {

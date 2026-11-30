@@ -236,10 +236,10 @@ func (c *Client) waitForLoginJQ(verifier string) (*LoginResult, error) {
 		return nil, fmt.Errorf("failed to read Q polling response: %w", err)
 	}
 	if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusRequestTimeout {
-		return nil, fmt.Errorf("Q polling expired (HTTP %d): %w", resp.StatusCode, ErrLoginVerificationExpired)
+		return nil, fmt.Errorf("%w: %w", newHTTPError(resp.StatusCode, "login Q polling expired (%d)", resp.StatusCode), ErrLoginVerificationExpired)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, newHTTPError(resp.StatusCode, "Q polling failed: HTTP %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
+		return nil, newHTTPError(resp.StatusCode, "login Q polling failed: HTTP %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
 	}
 
 	var parsed struct {
@@ -249,13 +249,13 @@ func (c *Client) waitForLoginJQ(verifier string) (*LoginResult, error) {
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("failed to parse Q polling response: %w", err)
+		return nil, fmt.Errorf("failed to parse login Q polling response: %w", err)
 	}
 	if parsed.Result.AuthPhase != "QRCODE_VERIFIED" {
-		return nil, fmt.Errorf("Q polling: unexpected authPhase %q", parsed.Result.AuthPhase)
+		return nil, fmt.Errorf("login Q polling: unexpected authPhase %q", parsed.Result.AuthPhase)
 	}
 	if parsed.Result.Verifier == "" {
-		return nil, errors.New("Q polling returned an empty verifier")
+		return nil, errors.New("login Q polling returned an empty verifier")
 	}
 
 	res, err := c.LoginV2WithVerifier(parsed.Result.Verifier)
@@ -287,7 +287,7 @@ func (c *Client) waitForLoginLF1(verifier string) (*LoginResult, error) {
 		return nil, fmt.Errorf("failed to read LF1 polling response: %w", err)
 	}
 	if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusRequestTimeout {
-		return nil, fmt.Errorf("LF1 polling failed: API error %d: %w", resp.StatusCode, ErrLoginVerificationExpired)
+		return nil, fmt.Errorf("%w: %w", newHTTPError(resp.StatusCode, "LF1 polling failed: API error %d", resp.StatusCode), ErrLoginVerificationExpired)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, loginPollingFailure(resp.StatusCode, body)
