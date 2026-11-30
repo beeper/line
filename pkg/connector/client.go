@@ -841,22 +841,6 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 		return false
 	} else {
 		lc.E2EE = mgr
-		// Storage key is optional for runtime decrypt/encrypt; try it for file support
-		client := lc.newClient()
-		ei3, err := client.GetEncryptedIdentityV3()
-		if err != nil {
-			lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch EncryptedIdentityV3")
-		} else {
-			if err := mgr.InitStorage(ei3.WrappedNonce, ei3.KDFParameter1, ei3.KDFParameter2); err != nil {
-				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to init storage key")
-			} else if data, err := mgr.LoadSecureDataFromFile(string(lc.UserLogin.ID)); err == nil {
-				if err := mgr.LoadMyKeyFromSecureData(data); err != nil {
-					lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to load E2EE key from secure data")
-				}
-			}
-		}
-		// DB metadata reflects the latest login, even if writing the secure file failed.
-		// Load it last so an older file cannot replace the freshly verified key.
 		if meta, ok := lc.UserLogin.Metadata.(*UserLoginMetadata); ok && len(meta.ExportedKeyMap) > 0 {
 			if err := mgr.LoadMyKeyFromExportedMap(meta.ExportedKeyMap); err != nil {
 				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to load E2EE key from DB metadata")

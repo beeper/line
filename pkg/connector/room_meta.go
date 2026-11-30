@@ -63,13 +63,17 @@ func lineGroupPowerLevels() *bridgev2.PowerLevelOverrides {
 	}
 }
 
-func (lc *LineClient) updateChatAttribute(ctx context.Context, chatMid string, attribute int, field string, value any) error {
+func (lc *LineClient) updateChatAttribute(ctx context.Context, chatMid string, attribute int, mutate func(*line.Chat)) error {
 	_, err := lc.callLine(ctx, func(client *line.Client) error {
-		chat, err := client.GetChatRaw(ctx, chatMid)
+		resp, err := client.GetChatsContext(ctx, []string{chatMid}, true, true)
 		if err != nil {
 			return err
 		}
-		chat[field] = value
+		if len(resp.Chats) == 0 {
+			return errors.New("chat not found")
+		}
+		chat := resp.Chats[0]
+		mutate(&chat)
 		return client.UpdateChat(ctx, int64(lc.nextUntrackedReqSeq()), chat, attribute)
 	})
 	return err
@@ -86,7 +90,9 @@ func (lc *LineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.Ma
 	} else if len(utf16.Encode([]rune(name))) > maxLineGroupNameLength {
 		return false, errGroupNameTooLong
 	}
-	if err := lc.updateChatAttribute(ctx, chatMid, line.ChatAttributeName, "chatName", name); err != nil {
+	if err := lc.updateChatAttribute(ctx, chatMid, line.ChatAttributeName, func(chat *line.Chat) {
+		chat.ChatName = name
+	}); err != nil {
 		return false, wrapSendError(err)
 	}
 	lc.cacheMu.Lock()
@@ -103,7 +109,9 @@ func (lc *LineClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridgev2.
 		return false, errNotEditableChat
 	}
 	if msg.Content.URL == "" && msg.Content.MSC3414File == nil {
-		if err := lc.updateChatAttribute(ctx, chatMid, line.ChatAttributePictureStatus, "picturePath", ""); err != nil {
+		if err := lc.updateChatAttribute(ctx, chatMid, line.ChatAttributePictureStatus, func(chat *line.Chat) {
+			chat.PicturePath = ""
+		}); err != nil {
 			return false, wrapSendError(err)
 		}
 		msg.Portal.AvatarID = ""

@@ -1,7 +1,6 @@
 package line
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -9,19 +8,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"time"
 
 	gen "github.com/beeper/line/pkg"
+	"github.com/beeper/line/pkg/thrift"
 )
 
 type QRCodeResponse struct {
 	CallbackURL                string `json:"callbackUrl"`
 	LongPollingMaxCount        int    `json:"longPollingMaxCount"`
 	LongPollingIntervalSeconds int    `json:"longPollingIntervalSec"`
+	Nonce                      string `json:"nonce,omitempty"`
 }
 
 func (c *Client) StartQRLogin(ctx context.Context) (session string, qr *QRCodeResponse, err error) {
@@ -48,31 +48,57 @@ func (c *Client) StartQRLogin(ctx context.Context) (session string, qr *QRCodeRe
 			session, qr = "", nil
 		}
 	}()
+
 	secret, err := runner.GenerateE2EESecret()
 	if err != nil {
 		return "", nil, err
 	}
-	var created struct {
-		Session string `json:"authSessionId"`
-	}
-	if err = c.callQRRPC(attemptCtx, "createSession", "", 0, struct{}{}, &created); err != nil {
+
+	sessReply, err := c.callQR(attemptCtx, "createSession", "", 0)
+	if err != nil {
 		return
 	}
-	if created.Session == "" {
-		return "", nil, fmt.Errorf("QR login returned an empty session")
+	sessStruct := sessReply.Struct(0)
+	session = sessStruct.Str(1)
+	if session == "" {
+		return "", nil, errors.New("QR login returned an empty session")
 	}
-	session = created.Session
-	qr = &QRCodeResponse{}
-	if err = c.callQRRPC(attemptCtx, "createQrCode", "", 0, map[string]string{"authSessionId": session}, qr); err != nil {
+
+	qrReply, err := c.callQR(attemptCtx, "createQrCodeForSecure", "", 0, thrift.Field{
+		ID:   1,
+		Type: thrift.TypeStruct,
+		Value: []thrift.Field{
+			{ID: 1, Type: thrift.TypeString, Value: session},
+		},
+	})
+	if err != nil {
 		return
 	}
+	qrStruct := qrReply.Struct(0)
+	if qrStruct == nil {
+		return "", nil, errors.New("QR login returned empty QR code response")
+	}
+	qr = &QRCodeResponse{
+		CallbackURL:                qrStruct.Str(1),
+		LongPollingMaxCount:        int(qrStruct.I32(2)),
+		LongPollingIntervalSeconds: int(qrStruct.I32(3)),
+		Nonce:                      qrStruct.Str(4),
+	}
+	if qr.LongPollingMaxCount <= 0 {
+		qr.LongPollingMaxCount = 12
+	}
+	if qr.LongPollingIntervalSeconds <= 0 {
+		qr.LongPollingIntervalSeconds = 30
+	}
+	attempt.QRNonce = qr.Nonce
+
 	callback, parseErr := url.Parse(qr.CallbackURL)
 	if parseErr != nil || callback.Scheme == "" || (callback.Host == "" && callback.Path == "") {
-		return "", nil, fmt.Errorf("QR login returned an invalid callback URL")
+		return "", nil, errors.New("QR login returned an invalid callback URL")
 	}
 	publicKey, err := hex.DecodeString(secret.PublicKeyHex)
 	if err != nil || len(publicKey) != 32 {
-		return "", nil, fmt.Errorf("QR login generated an invalid public key")
+		return "", nil, errors.New("QR login generated an invalid public key")
 	}
 	query := callback.Query()
 	query.Set("secret", base64.StdEncoding.EncodeToString(publicKey))
@@ -83,11 +109,31 @@ func (c *Client) StartQRLogin(ctx context.Context) (session string, qr *QRCodeRe
 }
 
 func (c *Client) CheckQRCodeVerifiedContext(ctx context.Context, session string, timeout time.Duration) error {
-	return c.callQRRPC(ctx, "checkQrCodeVerified", session, timeout, map[string]string{"authSessionId": session}, nil)
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	_, err := c.callQR(ctx, "checkQrCodeVerified", session, timeout, thrift.Field{
+		ID:   1,
+		Type: thrift.TypeStruct,
+		Value: []thrift.Field{
+			{ID: 1, Type: thrift.TypeString, Value: session},
+		},
+	})
+	return err
 }
 
 func (c *Client) VerifyQRCertificate(ctx context.Context, session, certificate string) (bool, error) {
-	err := c.callQRRPC(ctx, "verifyCertificate", "", 0, map[string]string{"authSessionId": session, "certificate": certificate}, nil)
+	if certificate == "" {
+		return false, nil
+	}
+	_, err := c.callQR(ctx, "verifyCertificate", "", 0, thrift.Field{
+		ID:   1,
+		Type: thrift.TypeStruct,
+		Value: []thrift.Field{
+			{ID: 1, Type: thrift.TypeString, Value: session},
+			{ID: 2, Type: thrift.TypeString, Value: certificate},
+		},
+	})
 	var response *QRError
 	if errors.As(err, &response) && response.HTTPStatus == http.StatusBadRequest {
 		return false, nil
@@ -95,7 +141,6 @@ func (c *Client) VerifyQRCertificate(ctx context.Context, session, certificate s
 	return err == nil, err
 }
 
-// QRError.Code is the gateway's wrapper code; the rest come from its data (an exception for 10051).
 type QRError struct {
 	Method        string `json:"-"`
 	HTTPStatus    int    `json:"-"`
@@ -124,7 +169,15 @@ func (e *QRError) Error() string {
 
 func IsQRLoginPollExpired(err error) bool {
 	var response *QRError
-	return errors.As(err, &response) && response.Code == 10052 && response.StatusCode == http.StatusGone
+	if errors.As(err, &response) {
+		if response.Code == 10052 && (response.StatusCode == http.StatusGone || response.StatusCode == http.StatusRequestTimeout) {
+			return true
+		}
+		if response.ExceptionCode == 100 {
+			return true
+		}
+	}
+	return false
 }
 
 func IsQRLoginPollRejected(err error) bool {
@@ -133,119 +186,159 @@ func IsQRLoginPollRejected(err error) bool {
 }
 
 func (c *Client) CreatePinCode(ctx context.Context, session string) (string, error) {
-	var result struct {
-		Pin string `json:"pinCode"`
-	}
-	if err := c.callQRRPC(ctx, "createPinCode", "", 0, map[string]string{"authSessionId": session}, &result); err != nil {
+	reply, err := c.callQR(ctx, "createPinCode", "", 0, thrift.Field{
+		ID:   1,
+		Type: thrift.TypeStruct,
+		Value: []thrift.Field{
+			{ID: 1, Type: thrift.TypeString, Value: session},
+		},
+	})
+	if err != nil {
 		return "", err
 	}
-	if result.Pin == "" {
-		return "", fmt.Errorf("QR login returned an empty PIN")
+	pin := reply.Struct(0).Str(1)
+	if pin == "" {
+		return "", errors.New("QR login returned an empty PIN")
 	}
-	return result.Pin, nil
+	return pin, nil
 }
 
 func (c *Client) CheckPinCodeVerifiedContext(ctx context.Context, session string) error {
-	return c.callQRRPC(ctx, "checkPinCodeVerified", session, 110*time.Second, map[string]string{"authSessionId": session}, nil)
+	_, err := c.callQR(ctx, "checkPinCodeVerified", session, 110*time.Second, thrift.Field{
+		ID:   1,
+		Type: thrift.TypeStruct,
+		Value: []thrift.Field{
+			{ID: 1, Type: thrift.TypeString, Value: session},
+		},
+	})
+	return err
 }
 
 func (c *Client) QRCodeLoginV2(ctx context.Context, session string) (*LoginResult, error) {
-	var result struct {
-		LoginResult
-		LastBindTimestamp string      `json:"lastBindTimestamp"`
-		MetaData          LoginResult `json:"metaData"`
+	if c.LoginAttempt == nil {
+		return nil, errors.New("QR login has not started")
 	}
-	args := map[string]any{"authSessionId": session, "systemName": "CHROMEOS", "modelName": "CHROME", "autoLoginIsRequired": false}
-	if err := c.callQRRPC(ctx, "qrCodeLoginV2", "", 0, args, &result); err != nil {
+	dev := c.device()
+	reqFields := []thrift.Field{
+		{ID: 1, Type: thrift.TypeString, Value: session},
+		{ID: 2, Type: thrift.TypeString, Value: dev.SystemName},
+		{ID: 3, Type: thrift.TypeString, Value: dev.ModelName},
+		{ID: 4, Type: thrift.TypeBool, Value: true},
+	}
+	method := "qrCodeLoginV2"
+	if c.LoginAttempt.QRNonce != "" {
+		method = "qrCodeLoginV2ForSecure"
+		reqFields = append(reqFields, thrift.Field{ID: 5, Type: thrift.TypeString, Value: c.LoginAttempt.QRNonce})
+	}
+	reply, err := c.callQR(ctx, method, "", 0, thrift.Field{
+		ID:    1,
+		Type:  thrift.TypeStruct,
+		Value: reqFields,
+	})
+	if err != nil {
 		return nil, err
 	}
-	res := &result.LoginResult
-	res.Attempt = c.LoginAttempt
-	res.LastPrimaryBindTime = result.LastBindTimestamp
-	res.EncryptedKeyChain = result.MetaData.EncryptedKeyChain
-	res.E2EEPublicKey = result.MetaData.E2EEPublicKey
-	res.E2EEVersion = result.MetaData.E2EEVersion
-	res.E2EEKeyID = result.MetaData.E2EEKeyID
-	if res.TokenV3IssueResult != nil && res.TokenV3IssueResult.AccessToken != "" {
-		res.AuthToken = res.TokenV3IssueResult.AccessToken
+	st := reply.Struct(0)
+	if st == nil {
+		return nil, errors.New("QR login returned empty response")
+	}
+
+	res := &LoginResult{
+		Attempt:     c.LoginAttempt,
+		Certificate: st.Str(1),
+		AuthToken:   st.Str(2),
+		Mid:         st.Str(4),
+	}
+	if ts := st.I64(9); ts != 0 {
+		res.LastPrimaryBindTime = strconv.FormatInt(ts, 10)
+	} else if ts := st.I64(5); ts != 0 {
+		res.LastPrimaryBindTime = strconv.FormatInt(ts, 10)
+	}
+	if v3 := st.Struct(3); v3 != nil {
+		res.TokenV3IssueResult = decodeTokenV3IssueResult(v3)
+		if res.TokenV3IssueResult.AccessToken != "" {
+			res.AuthToken = res.TokenV3IssueResult.AccessToken
+		}
+	}
+	for _, fid := range []int16{10, 6} {
+		applyQRE2EEMeta(res, st.StringMap(fid))
 	}
 	if res.AuthToken == "" {
-		return nil, fmt.Errorf("QR login returned no access token")
+		return nil, errors.New("QR login returned no access token")
 	}
 	c.AccessToken = res.AuthToken
 	return res, nil
 }
 
-func (c *Client) callQRRPC(ctx context.Context, method, session string, pollTimeout time.Duration, args, out any) error {
+func applyQRE2EEMeta(res *LoginResult, meta map[string]string) {
+	if len(meta) == 0 {
+		return
+	}
+	if res.EncryptedKeyChain == "" {
+		res.EncryptedKeyChain = meta["encryptedKeyChain"]
+	}
+	if res.E2EEPublicKey == "" {
+		res.E2EEPublicKey = meta["publicKey"]
+	}
+	if res.E2EEVersion == "" {
+		res.E2EEVersion = meta["e2eeVersion"]
+	}
+	if res.E2EEKeyID == "" {
+		res.E2EEKeyID = meta["keyId"]
+	}
+	if raw := meta["e2eeInfo"]; raw != "" && (res.EncryptedKeyChain == "" || res.E2EEPublicKey == "") {
+		var nested map[string]any
+		if json.Unmarshal([]byte(raw), &nested) == nil {
+			if s, ok := nested["encryptedKeyChain"].(string); ok && res.EncryptedKeyChain == "" {
+				res.EncryptedKeyChain = s
+			}
+			if s, ok := nested["publicKey"].(string); ok && res.E2EEPublicKey == "" {
+				res.E2EEPublicKey = s
+			}
+			if v, ok := nested["e2eeVersion"]; ok && res.E2EEVersion == "" {
+				res.E2EEVersion = fmt.Sprint(v)
+			}
+			if v, ok := nested["keyId"]; ok && res.E2EEKeyID == "" {
+				res.E2EEKeyID = fmt.Sprint(v)
+			}
+		}
+	}
+}
+
+func (c *Client) callQR(ctx context.Context, method, session string, pollTimeout time.Duration, fields ...thrift.Field) (thrift.Struct, error) {
 	if c.LoginAttempt == nil {
-		return fmt.Errorf("QR login has not started")
+		return nil, errors.New("QR login has not started")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.LoginAttempt.Context, cancel)
 	defer stop()
 	defer cancel()
 	if err := c.LoginAttempt.Context.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	body, err := json.Marshal([]any{args})
-	if err != nil {
-		return err
-	}
-	service := "SecondaryQrCodeLoginService"
+
+	path := QRLoginPath
+	extra := map[string]string{"x-line-access": ""}
+	var timeout time.Duration
 	if pollTimeout > 0 {
-		service = "SecondaryQrCodeLoginPermitNoticeService"
+		path = QRLoginPollPath
+		extra["x-line-access"] = session
+		extra["x-lst"] = strconv.FormatInt(pollTimeout.Milliseconds(), 10)
+		timeout = pollTimeout + 10*time.Second
 	}
-	path := "/api/talk/thrift/LoginQrCode/" + service + "/" + method
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://line-chrome-gw.line-apps.com"+path, bytes.NewReader(body))
+
+	reply, err := c.callThrift(ctx, path, ProtocolCompact, method, fields, extra, timeout)
 	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-chrome-version", ExtensionVersion)
-	req.Header.Set("x-lal", "en_US")
-	if session != "" {
-		req.Header.Set("X-Line-Session-ID", session)
-	}
-	if pollTimeout > 0 {
-		req.Header.Set("X-LST", strconv.FormatInt(pollTimeout.Milliseconds(), 10))
-	}
-	signature, err := c.LoginAttempt.Runner.GetSignature(path, string(body), "")
-	if err != nil {
-		return err
-	}
-	req.Header.Set("x-hmac", signature)
-	httpClient := *c.HTTPClient
-	if pollTimeout > 0 {
-		httpClient.Timeout = pollTimeout + 10*time.Second
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	var wrapper struct {
-		Code *int            `json:"code"`
-		Data json.RawMessage `json:"data"`
-	}
-	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&wrapper)
-	if resp.StatusCode != http.StatusOK || (wrapper.Code != nil && *wrapper.Code != 0) {
-		response := &QRError{}
-		// A mistyped field doesn't stop the others from decoding.
-		_ = json.Unmarshal(wrapper.Data, response)
-		response.Method, response.HTTPStatus, response.poll = method, resp.StatusCode, pollTimeout > 0
-		if wrapper.Code != nil {
-			response.Code = *wrapper.Code
+		if status := HTTPStatusCode(err); pollTimeout > 0 && (status == http.StatusGone || status == http.StatusRequestTimeout) {
+			return nil, &QRError{
+				Method:     method,
+				HTTPStatus: status,
+				Code:       10052,
+				StatusCode: status,
+				poll:       true,
+			}
 		}
-		return response
+		return nil, err
 	}
-	if decodeErr != nil || wrapper.Code == nil {
-		return fmt.Errorf("QR %s returned an invalid response", method)
-	}
-	if out != nil {
-		if err = json.Unmarshal(wrapper.Data, out); err != nil {
-			return fmt.Errorf("QR %s returned invalid data", method)
-		}
-	}
-	return ctx.Err()
+	return reply, ctx.Err()
 }

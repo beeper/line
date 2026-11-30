@@ -50,6 +50,9 @@ func IsTalkException(err error) bool {
 	if err == nil {
 		return false
 	}
+	if _, ok := asTalkExceptionError(err); ok {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return hasResponseErrorCode(msg) && strings.Contains(msg, "talkexception")
 }
@@ -155,6 +158,9 @@ func IsRefreshRequired(err error) bool {
 	if err == nil {
 		return false
 	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 119 || strings.Contains(strings.ToLower(te.Reason), "access token refresh required")
+	}
 	var refreshErr *tokenRefreshError
 	if errors.As(err, &refreshErr) && refreshErr.refreshRequired {
 		return true
@@ -168,6 +174,10 @@ func IsLoggedOut(err error) bool {
 	if err == nil {
 		return false
 	}
+	var refreshExc *RefreshExceptionError
+	if errors.As(err, &refreshExc) && refreshExc.ErrorCode == 1000 {
+		return true
+	}
 	var refreshErr *tokenRefreshError
 	if errors.As(err, &refreshErr) && refreshErr.loggedOut {
 		return true
@@ -180,6 +190,12 @@ func IsLoggedOut(err error) bool {
 }
 
 func LogoutReason(err error) (int, string, bool) {
+	if te, ok := asTalkExceptionError(err); ok {
+		data := talkExceptionData{Name: te.Service, Code: te.Code, Reason: te.Reason}
+		if isLogoutTalkException(data) {
+			return te.Code, te.Reason, true
+		}
+	}
 	var refreshErr *tokenRefreshError
 	if errors.As(err, &refreshErr) && refreshErr.logout.Code != 0 {
 		return refreshErr.logout.Code, refreshErr.logout.Reason, true
@@ -202,6 +218,9 @@ func isLogoutTalkException(talk talkExceptionData) bool {
 func IsInvalidSenderKey(err error) bool {
 	if err == nil {
 		return false
+	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 83 && strings.Contains(strings.ToLower(te.Reason), "invalid sender key")
 	}
 	var refreshErr *tokenRefreshError
 	if errors.As(err, &refreshErr) && refreshErr.invalidSenderKey {
@@ -277,6 +296,9 @@ func IsGroupKeyNotFound(err error) bool {
 	if errors.Is(err, ErrGroupKeyNotFound) {
 		return true
 	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 5
+	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "group key not found: not found") {
 		return true
@@ -295,6 +317,10 @@ func IsNoUsableE2EEGroupKey(err error) bool {
 	}
 	if errors.Is(err, ErrNoUsableE2EEGroupKey) {
 		return true
+	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 98 || te.Code == 1 ||
+			(te.Code == 100 && strings.EqualFold(strings.TrimSpace(te.Reason), "exceed max member"))
 	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "no group key found") ||
@@ -452,6 +478,14 @@ func parseTalkException(err error) (talkExceptionData, bool) {
 	if err == nil {
 		return talkExceptionData{}, false
 	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return talkExceptionData{
+			Name:    te.Service,
+			Message: te.Reason,
+			Code:    te.Code,
+			Reason:  te.Reason,
+		}, true
+	}
 	msg := err.Error()
 	start := strings.IndexByte(msg, '{')
 	if start < 0 {
@@ -477,6 +511,9 @@ func IsGroupKeyNotRegisteredError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 99 && strings.Contains(strings.ToLower(te.Reason), "group key is not registered")
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "\"code\":99,") &&
 		strings.Contains(msg, "group key is not registered")
@@ -488,6 +525,9 @@ func IsGroupKeyNotRegisteredError(err error) bool {
 func IsTalkExceptionNotFound(err error) bool {
 	if err == nil {
 		return false
+	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 5 && strings.EqualFold(strings.TrimSpace(te.Reason), "not found")
 	}
 	msg := strings.ToLower(err.Error())
 	return hasResponseErrorCode(msg) &&
@@ -504,6 +544,9 @@ func IsNotAMemberError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 10 && strings.Contains(strings.ToLower(te.Reason), "not a member")
+	}
 	msg := strings.ToLower(err.Error())
 	return hasResponseErrorCode(msg) &&
 		strings.Contains(msg, "talkexception") &&
@@ -514,6 +557,9 @@ func IsNotAMemberError(err error) bool {
 func IsInvalidPaidReactionType(err error) bool {
 	if err == nil {
 		return false
+	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return strings.Contains(strings.ToLower(te.Reason), "invalid paidreactiontype in reactiontype")
 	}
 	msg := strings.ToLower(err.Error())
 	return hasResponseErrorCode(msg) &&
