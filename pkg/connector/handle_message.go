@@ -308,8 +308,12 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 							bodyText = ptRetry
 							decryptionFailed = false
 						} else {
+							hist := lc.E2EE.GroupDecryptHistory(msg, portalIDStr)
 							groupDecryptLogContext(lc.UserLogin.Bridge.Log.Warn().Err(errRetry), msg, portalIDStr, opType).
-								Bool("sender_key_decrypted_before", lc.E2EE.HasDecryptedGroupSender(msg)).
+								Bool("sender_key_decrypted_before", hist.SenderDecrypted).
+								Bool("sender_key_decrypted_with_group_key", hist.SenderDecryptedWithGroupKey).
+								Int("group_key_senders_decrypted", hist.GroupKeySendersDecrypted).
+								Int("latest_group_key_id", hist.LatestGroupKeyID).
 								Msg("DecryptGroupMessage failed after group key refresh")
 						}
 					}
