@@ -22,15 +22,11 @@ import (
 
 type postNotificationTestMatrix struct {
 	bridgev2.MatrixAPI
-	mu        sync.Mutex
-	uploads   [][]byte
-	uploadErr error
+	mu      sync.Mutex
+	uploads [][]byte
 }
 
 func (m *postNotificationTestMatrix) UploadMedia(_ context.Context, _ id.RoomID, data []byte, fileName, _ string) (id.ContentURIString, *event.EncryptedFileInfo, error) {
-	if m.uploadErr != nil {
-		return "", nil, m.uploadErr
-	}
 	m.mu.Lock()
 	m.uploads = append(m.uploads, append([]byte(nil), data...))
 	m.mu.Unlock()
@@ -317,18 +313,17 @@ func TestConvertPostNotificationCancelsQueuedAlbumPreviewsAfterFailure(t *testin
 		DownloadAlbumPreview: func(ctx context.Context, _ *line.Client, _, oid, _, _ string) ([]byte, error) {
 			calls.Add(1)
 			if oid == "fatal-oid" {
-				return []byte{0xff, 0xd8, 0xff, 0x00}, nil
+				return nil, line.ErrOBSEncodingIncomplete
 			}
 			<-ctx.Done()
 			return nil, ctx.Err()
 		},
 	}
-	uploadErr := errors.New("upload failed")
 
 	converted, err := handler.ConvertPostNotification(
 		t.Context(),
 		&bridgev2.Portal{Portal: &database.Portal{MXID: id.RoomID("!room:example.com")}},
-		&postNotificationTestMatrix{uploadErr: uploadErr},
+		&postNotificationTestMatrix{},
 		line.Message{ContentMetadata: map[string]string{
 			"serviceType": "AB",
 			"chatId":      "chat-id",
@@ -346,8 +341,8 @@ func TestConvertPostNotificationCancelsQueuedAlbumPreviewsAfterFailure(t *testin
 	if converted != nil {
 		t.Fatalf("converted = %#v, want nil after fatal preview failure", converted)
 	}
-	if !errors.Is(err, uploadErr) {
-		t.Fatalf("err = %v, want upload error", err)
+	if !errors.Is(err, line.ErrOBSEncodingIncomplete) || !errors.Is(err, bridgev2.ErrIgnoringRemoteEvent) {
+		t.Fatalf("err = %v, want encoding and ignoring sentinels", err)
 	}
 	if got := calls.Load(); got > albumPreviewWorkerLimit {
 		t.Fatalf("download calls = %d, want at most %d after cancellation", got, albumPreviewWorkerLimit)
@@ -428,7 +423,7 @@ func TestConvertPostNotificationKeepsSuccessfulAlbumImagesWhenOneExpired(t *test
 	}
 }
 
-func TestConvertPostNotificationKeepsNoticeWhenAlbumPreviewDownloadFails(t *testing.T) {
+func TestConvertPostNotificationLeavesTransientAlbumFailureRetryable(t *testing.T) {
 	handler := &Handler{
 		NewClient: func() *line.Client {
 			return line.NewClient("token")
@@ -448,11 +443,11 @@ func TestConvertPostNotificationKeepsNoticeWhenAlbumPreviewDownloadFails(t *test
 		}},
 		nil,
 	)
-	if err != nil {
-		t.Fatalf("ConvertPostNotification returned error: %v", err)
+	if converted != nil {
+		t.Fatalf("converted = %#v, want nil for retryable failure", converted)
 	}
-	if len(converted.Parts) != 1 || converted.Parts[0].Content.MsgType != event.MsgNotice {
-		t.Fatalf("converted = %#v, want notice only", converted)
+	if !errors.Is(err, line.ErrOBSEncodingIncomplete) || !errors.Is(err, bridgev2.ErrIgnoringRemoteEvent) {
+		t.Fatalf("err = %v, want encoding and ignoring sentinels", err)
 	}
 }
 
