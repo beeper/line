@@ -241,15 +241,13 @@ func (h *Handler) convertAlbumPreview(
 	}
 	h.handleFinalAuthError(ctx, client, err)
 	if err != nil {
-		status := line.HTTPStatusCode(err)
-		sidORejected := media.SID == "o" && (status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusForbidden)
-		if errors.Is(err, line.ErrOBSObjectNotFound) || sidORejected {
+		if errors.Is(err, line.ErrOBSObjectNotFound) || (media.SID == "o" && ctx.Err() == nil) {
 			logEvt := h.Log.Warn().
 				Err(err).
 				Str("msg_id", messageID).
 				Str("media_oid", media.OID).
 				Str("media_sid", media.SID).
-				Int("status", status).
+				Int("status", line.HTTPStatusCode(err)).
 				Str("created_time", previewContext.CreatedTime).
 				Int("preview_index", index).
 				Int("preview_count", previewContext.PreviewCount).
@@ -260,7 +258,7 @@ func (h *Handler) convertAlbumPreview(
 			if errors.Is(err, line.ErrOBSObjectNotFound) {
 				logEvt.Msg("LINE album preview image expired before it could be bridged")
 			} else {
-				logEvt.Msg("LINE rejected album/o preview download, skipping it")
+				logEvt.Msg("Failed to download LINE album/o preview, skipping it")
 			}
 			return nil, nil
 		}
