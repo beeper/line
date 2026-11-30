@@ -45,7 +45,9 @@ func (h *Handler) ConvertSticker(ctx context.Context, portal *bridgev2.Portal, i
 		case "T":
 			stickerURL = baseURL + "/base/sticker.png"
 		case "CT":
-			stickerURL = baseURL + "/base/plus/sticker.png"
+			if stickerMessage != "" {
+				stickerURL = baseURL + "/base/plus/sticker.png"
+			}
 		}
 
 		var nameOverlay []byte
