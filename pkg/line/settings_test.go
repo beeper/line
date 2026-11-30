@@ -3,16 +3,14 @@ package line
 import (
 	"context"
 	"testing"
+
+	"github.com/beeper/line/pkg/thrift"
 )
 
 func TestUpdateSettingsAttributes2RequestBodyKeepsExplicitFalse(t *testing.T) {
 	notificationDisabledWithSub := false
-	var body string
-	client := newReactionTestClient(
-		t,
-		"/api/talk/thrift/Talk/TalkService/updateSettingsAttributes2",
-		&body,
-	)
+	var args thrift.Struct
+	client := newReactionTestClient(t, "updateSettingsAttributes2", &args)
 
 	err := client.UpdateSettingsAttributes2Context(
 		context.Background(),
@@ -24,22 +22,35 @@ func TestUpdateSettingsAttributes2RequestBodyKeepsExplicitFalse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const want = `[1994881164,[16],{"notificationDisabledWithSub":false}]`
-	if body != want {
-		t.Fatalf("request body = %s, want %s", body, want)
+	if args.I32(1) != 1994881164 {
+		t.Fatalf("reqSeq = %d, want 1994881164", args.I32(1))
+	}
+	settings := args.Struct(3)
+	if !settings.Has(18) || settings.Bool(18) != false {
+		t.Fatalf("settings field 18 = (has=%v, val=%v), want (true, false)", settings.Has(18), settings.Bool(18))
+	}
+	attrs := args.IntList(4)
+	if len(attrs) != 1 || attrs[0] != SettingsAttributeNotificationDisabledWithSub {
+		t.Fatalf("attrs = %v, want [%d]", attrs, SettingsAttributeNotificationDisabledWithSub)
 	}
 }
 
 func TestUpdateSettingsAttributes2PreservesAuthErrorDetails(t *testing.T) {
 	notificationDisabledWithSub := false
-	client := newReactionTestClientWithResponse(
-		t,
-		"/api/talk/thrift/Talk/TalkService/updateSettingsAttributes2",
-		`{"code":10051,"message":"RESPONSE_ERROR","data":{"name":"TalkException","code":119,"reason":"Access token refresh required"}}`,
-		nil,
-	)
+	reply, err := thrift.WriteCompactReply("updateSettingsAttributes2", 0, []thrift.Field{{
+		ID:   1,
+		Type: thrift.TypeStruct,
+		Value: []thrift.Field{
+			{ID: 1, Type: thrift.TypeI32, Value: int32(119)},
+			{ID: 2, Type: thrift.TypeString, Value: "Access token refresh required"},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newReactionTestClientWithResponse(t, TalkPath, "updateSettingsAttributes2", reply, nil)
 
-	err := client.UpdateSettingsAttributes2Context(
+	err = client.UpdateSettingsAttributes2Context(
 		context.Background(),
 		123,
 		[]int{SettingsAttributeNotificationDisabledWithSub},

@@ -282,11 +282,15 @@ type ChatExtra struct {
 }
 
 type GroupExtra struct {
-	CreatorMid       string         `json:"creatorMid"`
-	PreventedMids    FlexibleMidMap `json:"preventedMids"`
-	InvitationTicket string         `json:"invitationTicket"`
-	MemberMids       FlexibleMidMap `json:"memberMids"`
-	InviteeMids      FlexibleMidMap `json:"inviteeMids"`
+	CreatorMid        string         `json:"creatorMid"`
+	PreventedMids     FlexibleMidMap `json:"preventedMids"`
+	PreventedByTicket bool           `json:"preventedJoinByTicket,omitempty"`
+	InvitationTicket  string         `json:"invitationTicket"`
+	MemberMids        FlexibleMidMap `json:"memberMids"`
+	InviteeMids       FlexibleMidMap `json:"inviteeMids"`
+	AddFriendDisabled bool           `json:"addFriendDisabled,omitempty"`
+	TicketDisabled    bool           `json:"ticketDisabled,omitempty"`
+	AutoName          bool           `json:"autoName,omitempty"`
 }
 
 type PeerExtra struct {

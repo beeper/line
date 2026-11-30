@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,22 +22,20 @@ import (
 
 	gen "github.com/beeper/line/pkg"
 	"github.com/beeper/line/pkg/line/password"
+	"github.com/beeper/line/pkg/thrift"
 )
 
 const (
-	BaseURL               = "https://line-chrome-gw.line-apps.com/api/talk/thrift/Talk"
-	ShopBaseURL           = "https://line-chrome-gw.line-apps.com/api/shop/thrift/ShopService"
-	ExtensionVersion      = "3.7.2"
-	UserAgent             = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 	rpcClientTimeout      = 30 * time.Second
 	obsMaxRetries         = 5
-	lineApplicationHeader = "CHROMEOS\t" + ExtensionVersion + "\tChrome_OS\t"
 	albumPreviewChannelID = "1341209850"
 	albumPreviewTID       = "f482x482"
+	OBSBaseURL            = "https://obs.line-apps.com"
 )
 
 var (
-	obsRetryDelay = 2 * time.Second
+	lineApplicationHeader = DefaultDevice.ApplicationHeader()
+	obsRetryDelay         = 2 * time.Second
 
 	ErrOBSObjectNotFound     = errors.New("LINE OBS object not found")
 	ErrOBSEncodingIncomplete = errors.New("LINE OBS object encoding incomplete")
@@ -45,11 +44,14 @@ var (
 )
 
 type Client struct {
-	LoginAttempt  *LoginAttempt
-	HTTPClient    *http.Client
-	OBSClient     *http.Client
-	AccessToken   string
-	OBSTokenCache *OBSTokenCache
+	LoginAttempt      *LoginAttempt
+	Device            DeviceProfile
+	BaseURL           string
+	HTTPClient        *http.Client
+	OBSClient         *http.Client
+	AccessToken       string
+	OBSTokenCache     *OBSTokenCache
+	OnNextAccessToken func(string)
 
 	channelTokenMu    sync.Mutex
 	channelTokenCache map[string]cachedChannelAccessToken
@@ -59,6 +61,7 @@ type LoginAttempt struct {
 	Runner  *gen.Runner
 	Context context.Context
 	cancel  context.CancelFunc
+	QRNonce string
 }
 
 func (a *LoginAttempt) Close() {
@@ -88,6 +91,7 @@ type cachedChannelAccessToken struct {
 
 func NewClient(token string) *Client {
 	return &Client{
+		Device:        DefaultDevice,
 		HTTPClient:    &http.Client{Timeout: rpcClientTimeout},
 		OBSClient:     &http.Client{},
 		AccessToken:   token,
@@ -132,34 +136,24 @@ func (c *Client) LoginContext(ctx context.Context, email, pass, certificate stri
 		}
 	}()
 
-	// 1. Get RSA Key Info
 	rsaKey, err := c.GetRSAKeyInfo()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get RSA key info: %w", err)
 	}
 
-	// 2. Encrypt Password
 	encryptedPass, err := password.EncryptPassword(email, pass, rsaKey.SessionKey, rsaKey.NValue, rsaKey.EValue)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encrypt password: %w", err)
 	}
 
-	// 3. Generate E2EE Secret
 	secretRes, err := attempt.Runner.GenerateE2EESecret()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate e2ee secret: %w", err)
 	}
 
-	// 4. LoginV2
-	// Identifier is KeyName when using RSA; certificate allows skipping PIN verification
 	noE2EE := false
-	respBytes, err := c.LoginV2(rsaKey.KeyName, encryptedPass, certificate, secretRes.Secret)
-	unsupported := err == nil && isLoginNotSupported(errors.New(string(respBytes)))
-	if err != nil && HTTPStatusCode(err) == http.StatusBadRequest {
-		unsupported = isLoginNotSupported(err)
-	}
-	if unsupported {
-		// LSOFF: E2EE login not supported, retry without secret using fresh RSA key
+	res, err := c.loginV2RPC(attemptCtx, 2, rsaKey.KeyName, encryptedPass, certificate, "", secretRes.Secret)
+	if err != nil && isLoginNotSupported(err) {
 		log.Printf("[LINE] E2EE login not supported, retrying without secret (LSOFF)")
 		noE2EE = true
 		rsaKey2, err2 := c.GetRSAKeyInfo()
@@ -170,46 +164,29 @@ func (c *Client) LoginContext(ctx context.Context, email, pass, certificate stri
 		if err2 != nil {
 			return nil, fmt.Errorf("failed to encrypt password for LSOFF retry: %w", err2)
 		}
-		respBytes, err = c.LoginV2WithType(0, rsaKey2.KeyName, encryptedPass2, "", "")
+		res, err = c.loginV2RPC(attemptCtx, 0, rsaKey2.KeyName, encryptedPass2, "", "", "")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("login failed: %w", err)
 	}
 
-	var wrapper struct {
-		Code    int         `json:"code"`
-		Message string      `json:"message"`
-		Data    LoginResult `json:"data"`
-	}
-	if err := json.Unmarshal(respBytes, &wrapper); err != nil {
-		return nil, fmt.Errorf("failed to parse login response: %w", err)
-	}
-	if wrapper.Code != 0 {
-		return nil, fmt.Errorf("loginV2 failed: %s (code %d)", wrapper.Message, wrapper.Code)
-	}
-	res := wrapper.Data
 	if res.PinCode != "" {
 		res.Pin = res.PinCode
 	} else {
-		res.Pin = secretRes.Pin // Store locally for display
+		res.Pin = secretRes.Pin
 	}
-
 	res.NoE2EE = noE2EE
 	if noE2EE {
 		attempt.Runner.Close()
 	}
 
-	// Prefer the V3 token if present, otherwise fall back to legacy authToken.
-	// LINE returns only the V3 token when re-authenticating with a stored
-	// certificate, so callers that key on AuthToken would otherwise fall into
-	// the PIN flow despite the login succeeding.
 	if res.TokenV3IssueResult != nil && res.TokenV3IssueResult.AccessToken != "" {
 		res.AuthToken = res.TokenV3IssueResult.AccessToken
 		c.AccessToken = res.TokenV3IssueResult.AccessToken
 	} else if res.AuthToken != "" {
 		c.AccessToken = res.AuthToken
 	}
-	return &res, nil
+	return res, nil
 }
 
 func isLoginNotSupported(err error) bool {
@@ -226,7 +203,6 @@ func (c *Client) WaitForLogin(verifier string, noE2EE bool) (res *LoginResult, e
 		if err != nil && c.LoginAttempt != nil {
 			c.LoginAttempt.Close()
 		}
-
 		if res != nil {
 			res.Attempt = c.LoginAttempt
 			res.NoE2EE = noE2EE
@@ -239,32 +215,14 @@ func (c *Client) WaitForLogin(verifier string, noE2EE bool) (res *LoginResult, e
 	return c.waitForLoginLF1(verifier)
 }
 
-// waitForLoginJQ polls the JQ endpoint for LSOFF accounts (no E2EE).
 func (c *Client) waitForLoginJQ(verifier string) (*LoginResult, error) {
-	url := "https://line-chrome-gw.line-apps.com/api/talk/long-polling/JQ"
-
-	req, err := http.NewRequestWithContext(c.requestContext(), "GET", url, nil)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodGet, c.baseURL()+"/Q", nil)
 	if err != nil {
 		return nil, err
 	}
-
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-chrome-version", ExtensionVersion)
-	req.Header.Set("x-lal", "en_US")
-	req.Header["X-Line-Session-ID"] = []string{verifier}
-	req.Header["X-LST"] = []string{"180000"}
-
-	hmacRunner, err := gen.GetRunner()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get HMAC runner: %w", err)
-	}
-
-	path := strings.Split(url, "https://line-chrome-gw.line-apps.com")[1]
-	signature, err := hmacRunner.GetSignature(path, "", c.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate HMAC for polling: %w", err)
-	}
-	req.Header.Set("x-hmac", signature)
+	c.setLEGYHeaders(req, http.MethodGet, false)
+	req.Header.Set("x-line-access", verifier)
+	req.Header.Set("x-lst", "180000")
 
 	pollClient := &http.Client{Timeout: 200 * time.Second}
 	resp, err := pollClient.Do(req)
@@ -273,32 +231,34 @@ func (c *Client) waitForLoginJQ(verifier string) (*LoginResult, error) {
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
-
-	// JQ response: {"data":{"result":{"verifier":"...","authPhase":"QRCODE_VERIFIED",...}}}
-	var wrapper struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			Result struct {
-				Verifier  string `json:"verifier"`
-				AuthPhase string `json:"authPhase"`
-			} `json:"result"`
-		} `json:"data"`
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read Q polling response: %w", err)
 	}
-	if err := json.Unmarshal(body, &wrapper); err != nil {
-		return nil, fmt.Errorf("failed to parse JQ polling response: %w", err)
+	if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusRequestTimeout {
+		return nil, fmt.Errorf("Q polling expired (HTTP %d): %w", resp.StatusCode, ErrLoginVerificationExpired)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, newHTTPError(resp.StatusCode, "Q polling failed: HTTP %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
 	}
 
-	if wrapper.Data.Result.AuthPhase != "QRCODE_VERIFIED" {
-		return nil, fmt.Errorf("JQ polling: unexpected authPhase %q", wrapper.Data.Result.AuthPhase)
+	var parsed struct {
+		Result struct {
+			Verifier  string `json:"verifier"`
+			AuthPhase string `json:"authPhase"`
+		} `json:"result"`
 	}
-	if wrapper.Data.Result.Verifier == "" {
-		return nil, errors.New("JQ polling returned an empty verifier")
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("failed to parse Q polling response: %w", err)
+	}
+	if parsed.Result.AuthPhase != "QRCODE_VERIFIED" {
+		return nil, fmt.Errorf("Q polling: unexpected authPhase %q", parsed.Result.AuthPhase)
+	}
+	if parsed.Result.Verifier == "" {
+		return nil, errors.New("Q polling returned an empty verifier")
 	}
 
-	log.Printf("[LINE] JQ poll verified, finalizing non-E2EE login")
-	res, err := c.LoginV2WithVerifier(wrapper.Data.Result.Verifier)
+	res, err := c.LoginV2WithVerifier(parsed.Result.Verifier)
 	if err != nil {
 		return nil, fmt.Errorf("non-E2EE login finalization failed: %w", err)
 	}
@@ -306,32 +266,14 @@ func (c *Client) waitForLoginJQ(verifier string) (*LoginResult, error) {
 	return res, nil
 }
 
-// waitForLoginLF1 polls the LF1 endpoint for LSON accounts (E2EE).
 func (c *Client) waitForLoginLF1(verifier string) (*LoginResult, error) {
-	url := "https://line-chrome-gw.line-apps.com/api/talk/long-polling/LF1"
-
-	req, err := http.NewRequestWithContext(c.requestContext(), "GET", url, nil)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodGet, c.baseURL()+"/LF1", nil)
 	if err != nil {
 		return nil, err
 	}
-
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-chrome-version", ExtensionVersion)
-	req.Header.Set("x-lal", "en_US")
-	req.Header["X-Line-Session-ID"] = []string{verifier}
-	req.Header["X-LST"] = []string{"110000"}
-
-	hmacRunner, err := gen.GetRunner()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get HMAC runner: %w", err)
-	}
-
-	path := strings.Split(url, "https://line-chrome-gw.line-apps.com")[1]
-	signature, err := hmacRunner.GetSignature(path, "", c.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate HMAC for polling: %w", err)
-	}
-	req.Header.Set("x-hmac", signature)
+	c.setLEGYHeaders(req, http.MethodGet, false)
+	req.Header.Set("x-line-access", verifier)
+	req.Header.Set("x-lst", "110000")
 
 	pollClient := &http.Client{Timeout: 120 * time.Second}
 	resp, err := pollClient.Do(req)
@@ -344,28 +286,19 @@ func (c *Client) waitForLoginLF1(verifier string) (*LoginResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read LF1 polling response: %w", err)
 	}
+	if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusRequestTimeout {
+		return nil, fmt.Errorf("LF1 polling failed: API error %d: %w", resp.StatusCode, ErrLoginVerificationExpired)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, loginPollingFailure(resp.StatusCode, body)
 	}
 
-	var wrapper struct {
-		Code    *int               `json:"code"`
-		Message string             `json:"message"`
-		Data    LoginPollingResult `json:"data"`
-	}
-	if err := json.Unmarshal(body, &wrapper); err != nil {
+	var parsed LoginPollingResult
+	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("failed to parse LF1 polling response: %w", err)
 	}
-	if wrapper.Code == nil {
-		return nil, errors.New("LF1 polling returned an invalid response without a success code")
-	}
-	if *wrapper.Code != 0 {
-		return nil, loginPollingFailure(resp.StatusCode, body)
-	}
 
-	meta := wrapper.Data.Result.Metadata
-
-	// LSON path: confirm E2EE handshake first, then finalize with verifier
+	meta := parsed.Result.Metadata
 	if meta.EncryptedKeyChain != "" && meta.PublicKey != "" {
 		confirmedVerifier, err := c.ConfirmE2EELogin(verifier, meta.PublicKey, meta.EncryptedKeyChain)
 		if err != nil {
@@ -382,7 +315,6 @@ func (c *Client) waitForLoginLF1(verifier string) (*LoginResult, error) {
 		return res, nil
 	}
 
-	// Direct token in LF1 response (some login flows)
 	if meta.AuthToken != "" || meta.Certificate != "" {
 		return &LoginResult{
 			AuthToken:   meta.AuthToken,
@@ -390,101 +322,36 @@ func (c *Client) waitForLoginLF1(verifier string) (*LoginResult, error) {
 		}, nil
 	}
 
-	// Fallback: try finalizing with verifier directly
-	log.Printf("[LINE] No E2EE key chain in LF1 response, attempting direct login")
-	if res, err := c.LoginV2WithVerifier(verifier); err != nil {
+	res, err := c.LoginV2WithVerifier(verifier)
+	if err != nil {
 		return nil, fmt.Errorf("login finalization failed: %w", err)
-	} else {
-		return res, nil
 	}
+	return res, nil
 }
 
 func (c *Client) GetRSAKeyInfo() (*RSAKeyInfo, error) {
-	// callRPC args marshals to [1]
-	resp, err := c.callRPC("TalkService", "getRSAKeyInfo", 1)
+	reply, err := c.callThrift(
+		c.requestContext(),
+		RSAKeyPath,
+		ProtocolCompact,
+		"getRSAKeyInfo",
+		[]thrift.Field{{ID: 2, Type: thrift.TypeI32, Value: int32(1)}},
+		map[string]string{"x-line-access": ""},
+		0,
+	)
 	if err != nil {
 		return nil, err
 	}
-	var wrapper struct {
-		Code    int        `json:"code"`
-		Message string     `json:"message"`
-		Data    RSAKeyInfo `json:"data"`
+	st := reply.Struct(0)
+	if st == nil {
+		return nil, errors.New("getRSAKeyInfo returned empty result")
 	}
-	if err := json.Unmarshal(resp, &wrapper); err != nil {
-		return nil, err
-	}
-	return &wrapper.Data, nil
-}
-
-func (c *Client) callRPC(service, method string, args ...interface{}) ([]byte, error) {
-	return c.callRPCContext(c.requestContext(), service, method, args...)
-}
-
-func (c *Client) callRPCContext(ctx context.Context, service, method string, args ...interface{}) ([]byte, error) {
-	return c.callRPCWithBaseURLContext(ctx, BaseURL, service, method, args...)
-}
-
-func (c *Client) callShopRPC(service, method string, args ...interface{}) ([]byte, error) {
-	return c.callRPCWithBaseURL(ShopBaseURL, service, method, args...)
-}
-
-func (c *Client) callRPCWithBaseURL(baseURL, service, method string, args ...interface{}) ([]byte, error) {
-	return c.callRPCWithBaseURLContext(c.requestContext(), baseURL, service, method, args...)
-}
-
-func (c *Client) callRPCWithBaseURLContext(ctx context.Context, baseURL, service, method string, args ...interface{}) ([]byte, error) {
-	url := fmt.Sprintf("%s/%s/%s", baseURL, service, method)
-
-	var bodyBytes []byte
-	if len(args) == 0 {
-		bodyBytes = []byte("[]")
-	} else {
-		var err error
-		bodyBytes, err = json.Marshal(args)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal args: %w", err)
-		}
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-chrome-version", ExtensionVersion)
-	req.Header.Set("x-line-application", "CHROMEOS\t3.7.2\tChrome_OS")
-	req.Header.Set("x-lal", "en_US")
-	if c.AccessToken != "" {
-		req.Header.Set("x-line-access", c.AccessToken)
-		req.Header.Set("Cookie", fmt.Sprintf("lct=%s", c.AccessToken))
-	}
-
-	hmacRunner, err := gen.GetRunner()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get HMAC runner: %w", err)
-	}
-
-	signature, err := hmacRunner.GetSignature(strings.Split(url, "https://line-chrome-gw.line-apps.com")[1], string(bodyBytes), c.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate HMAC signature: %w", err)
-	}
-	req.Header.Set("x-hmac", signature)
-
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != 200 {
-		return nil, newHTTPError(resp.StatusCode, "API error %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	return respBody, nil
+	return &RSAKeyInfo{
+		KeyName:    st.Str(1),
+		NValue:     st.Str(2),
+		EValue:     st.Str(3),
+		SessionKey: st.Str(4),
+	}, nil
 }
 
 // ConfirmE2EELogin completes the E2EE handshake after LF1 by hashing the encrypted key
@@ -493,167 +360,116 @@ func (c *Client) ConfirmE2EELogin(verifier, serverPublicKeyB64, encryptedKeyChai
 	if c.LoginAttempt == nil {
 		return "", errors.New("missing E2EE login attempt")
 	}
-	runner := c.LoginAttempt.Runner
-
-	hash, err := runner.GenerateConfirmHash(serverPublicKeyB64, encryptedKeyChainB64)
+	hashB64, err := c.LoginAttempt.Runner.GenerateConfirmHash(serverPublicKeyB64, encryptedKeyChainB64)
 	if err != nil {
 		return "", fmt.Errorf("failed to derive confirm hash: %w", err)
 	}
-
-	bodyBytes, err := json.Marshal([]string{verifier, hash})
+	hashBytes, err := base64.StdEncoding.DecodeString(hashB64)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal confirm payload: %w", err)
+		return "", fmt.Errorf("failed to decode confirm hash: %w", err)
 	}
 
-	url := "https://line-chrome-gw.line-apps.com/api/talk/thrift/Talk/AuthService/confirmE2EELogin"
-	respBytes, err := c.postWithHMAC(url, bodyBytes)
+	reply, err := c.callAuth(
+		c.requestContext(),
+		"confirmE2EELogin",
+		thrift.Field{ID: 1, Type: thrift.TypeString, Value: verifier},
+		thrift.Field{ID: 2, Type: thrift.TypeString, Value: hashBytes},
+	)
 	if err != nil {
 		return "", err
 	}
-
-	var wrapper struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    string `json:"data"`
+	confirmed := reply.Str(0)
+	if confirmed == "" {
+		return "", errors.New("confirmE2EELogin returned an empty verifier")
 	}
-	if err := json.Unmarshal(respBytes, &wrapper); err != nil {
-		return "", fmt.Errorf("failed to parse confirmE2EELogin response: %w", err)
-	}
-	if wrapper.Code != 0 {
-		return "", fmt.Errorf("confirmE2EELogin failed: %s", wrapper.Message)
-	}
-	if wrapper.Data == "" {
-		return "", fmt.Errorf("confirmE2EELogin returned an empty verifier")
-	}
-	return wrapper.Data, nil
-}
-
-// postWithHMAC is a small helper for non-standard RPC endpoints that still expect
-// the same headers and HMAC signature as the Talk endpoints.
-func (c *Client) postWithHMAC(fullURL string, body []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(c.requestContext(), "POST", fullURL, bytes.NewBuffer(body))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-chrome-version", ExtensionVersion)
-	req.Header.Set("x-line-application", "CHROMEOS\t3.7.2\tChrome_OS")
-	req.Header.Set("x-lal", "en_US")
-	if c.AccessToken != "" {
-		req.Header.Set("x-line-access", c.AccessToken)
-		req.Header.Set("Cookie", fmt.Sprintf("lct=%s", c.AccessToken))
-	}
-
-	hmacRunner, err := gen.GetRunner()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get HMAC runner: %w", err)
-	}
-
-	path := strings.Split(fullURL, "https://line-chrome-gw.line-apps.com")[1]
-	signature, err := hmacRunner.GetSignature(path, string(body), c.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate HMAC signature: %w", err)
-	}
-	req.Header.Set("x-hmac", signature)
-
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		respBody, _ := io.ReadAll(resp.Body)
-		return nil, newHTTPError(resp.StatusCode, "HTTP %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	return io.ReadAll(resp.Body)
+	return confirmed, nil
 }
 
 func (c *Client) UploadChatPicture(ctx context.Context, chatMid string, data []byte, contentType string) error {
-	fullURL := "https://line-chrome-gw.line-apps.com/api/obs/uploadProfile?mid=" + url.QueryEscape(chatMid)
+	obsToken, err := c.AcquireEncryptedAccessToken()
+	if err != nil {
+		return fmt.Errorf("failed to acquire OBS token: %w", err)
+	}
+
+	fullURL := fmt.Sprintf("%s/r/talk/g/%s", OBSBaseURL, url.PathEscape(chatMid))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
-	req.Header.Set("Content-Type", contentType)
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-chrome-version", ExtensionVersion)
-	req.Header.Set("x-line-application", "CHROMEOS\t3.7.2\tChrome_OS")
-	req.Header.Set("x-lal", "en_US")
-	if c.AccessToken != "" {
-		req.Header.Set("x-line-access", c.AccessToken)
-		req.Header.Set("Cookie", fmt.Sprintf("lct=%s", c.AccessToken))
+
+	obsParams := map[string]string{
+		"ver":  "2.0",
+		"name": "profile.jpg",
+		"type": "image",
+		"cat":  "original",
 	}
-	resp, err := c.HTTPClient.Do(req)
+	obsParamsJSON, _ := json.Marshal(obsParams)
+	obsParamsB64 := base64.StdEncoding.EncodeToString(obsParamsJSON)
+
+	dev := c.device()
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("User-Agent", dev.UserAgent())
+	req.Header.Set("x-line-application", dev.ApplicationHeader())
+	req.Header.Set("x-lal", "en_US")
+	req.Header.Set("X-Obs-Params", obsParamsB64)
+	req.Header.Set("x-line-access", obsToken)
+
+	resp, err := c.obsHTTPClient().Do(req)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
+
 	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return newHTTPError(resp.StatusCode, "uploadProfile failed (%d): %s", resp.StatusCode, string(respBody))
-	}
-	var wrapper struct {
-		Code int `json:"code"`
-	}
-	if err := json.Unmarshal(respBody, &wrapper); err != nil {
-		return fmt.Errorf("failed to parse uploadProfile response: %w", err)
-	}
-	if wrapper.Code != 0 {
-		return fmt.Errorf("uploadProfile failed: %s", respBody)
 	}
 	return nil
 }
 
 func (c *Client) RefreshAccessToken(refreshToken string) (*TokenV3IssueResult, error) {
-	url := "https://line-chrome-gw.line-apps.com/api/auth/tokenRefresh"
-
-	reqBody := RefreshAccessTokenRequest{
-		RefreshToken: refreshToken,
-		RetryCount:   0,
+	reqFields := []thrift.Field{
+		{ID: 1, Type: thrift.TypeString, Value: refreshToken},
 	}
-
-	bodyBytes, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal refresh request: %w", err)
-	}
-
-	respBytes, err := c.postWithHMAC(url, bodyBytes)
+	reply, err := c.callThrift(
+		c.requestContext(),
+		TokenRefreshPath,
+		ProtocolCompact,
+		"refresh",
+		[]thrift.Field{{ID: 1, Type: thrift.TypeStruct, Value: reqFields}},
+		nil,
+		0,
+	)
 	if err != nil {
 		return nil, err
 	}
-
-	var response struct {
-		TokenV3IssueResult
-		Code int             `json:"code"`
-		Data json.RawMessage `json:"data"`
+	st := reply.Struct(0)
+	if st == nil {
+		return nil, errors.New("refresh response missing result")
 	}
-	if err := json.Unmarshal(respBytes, &response); err != nil {
-		return nil, fmt.Errorf("failed to parse refresh response: %w", err)
+	res := &TokenV3IssueResult{
+		AccessToken:             st.Str(1),
+		DurationUntilRefreshSec: strconv.FormatInt(st.I64(2), 10),
+		TokenIssueTimeEpochSec:  strconv.FormatInt(st.I64(4), 10),
+		RefreshToken:            st.Str(5),
 	}
-	if response.Code != 0 {
-		return nil, newTokenRefreshError(response.Code, respBytes)
-	}
-	res := response.TokenV3IssueResult
-	if response.Data != nil && !bytes.Equal(bytes.TrimSpace(response.Data), []byte("null")) {
-		res = TokenV3IssueResult{}
-		if err := json.Unmarshal(response.Data, &res); err != nil {
-			return nil, fmt.Errorf("failed to parse refresh response: %w", err)
+	if rp := st.Struct(3); rp != nil {
+		res.RefreshApiRetryPolicy = &RefreshApiRetryPolicy{
+			InitialDelayInMillis: strconv.FormatInt(rp.I64(1), 10),
+			MaxDelayInMillis:     strconv.FormatInt(rp.I64(2), 10),
+			Multiplier:           rp.F64(3),
+			JitterRate:           rp.F64(4),
 		}
 	}
 	if res.AccessToken == "" {
-		return nil, newTokenRefreshError(0, respBytes)
+		return nil, errors.New("refresh response missing access token")
 	}
-
 	c.AccessToken = res.AccessToken
-
-	return &res, nil
+	return res, nil
 }
-
-const OBSBaseURL = "https://obs.line-apps.com"
 
 // obsTypeFromSID maps the OBS SID to the correct "type" field in X-Obs-Params.
 // Encrypted endpoints (emi/emv/emf/ema) expect "file" since the data is opaque binary.
@@ -673,9 +489,8 @@ func (c *Client) UploadOBSPlain(data []byte, oid string, obsType string) error {
 		return fmt.Errorf("failed to acquire OBS token: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/r/talk/m/%s", OBSBaseURL, oid)
-
-	req, err := http.NewRequestWithContext(c.requestContext(), "POST", url, bytes.NewReader(data))
+	reqURL := fmt.Sprintf("%s/r/talk/m/%s", OBSBaseURL, oid)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodPost, reqURL, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("failed to create OBS request: %w", err)
 	}
@@ -688,8 +503,9 @@ func (c *Client) UploadOBSPlain(data []byte, oid string, obsType string) error {
 	obsParamsJSON, _ := json.Marshal(obsParams)
 	obsParamsB64 := base64.StdEncoding.EncodeToString(obsParamsJSON)
 
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-application", "CHROMEOS\t3.7.2\tChrome_OS")
+	dev := c.device()
+	req.Header.Set("User-Agent", dev.UserAgent())
+	req.Header.Set("x-line-application", dev.ApplicationHeader())
 	req.Header.Set("x-lal", "en_US")
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Obs-Params", obsParamsB64)
@@ -702,43 +518,36 @@ func (c *Client) UploadOBSPlain(data []byte, oid string, obsType string) error {
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != 200 && resp.StatusCode != 201 {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return newHTTPError(resp.StatusCode, "OBS upload failed (%d): %s", resp.StatusCode, string(body))
 	}
-
 	return nil
 }
 
 // UploadOBS uploads media to LINE's Object Storage and returns the Object ID (OID).
-// Default uses "emi" SID for images
 func (c *Client) UploadOBS(data []byte) (string, error) {
 	return c.UploadOBSWithSID(data, "emi")
 }
 
-// SID: emi (images), emv (videos), ema (audio), emf (files)
+// UploadOBSWithSID uploads E2EE media to OBS (SID: emi, emv, ema, emf).
 func (c *Client) UploadOBSWithSID(data []byte, sid string) (string, error) {
-	// First, acquire the OBS-specific encrypted access token
 	obsToken, err := c.AcquireEncryptedAccessToken()
 	if err != nil {
 		return "", fmt.Errorf("failed to acquire OBS token: %w", err)
 	}
 
-	// Generate a random Request ID (UUID-like)
 	reqIDBytes := make([]byte, 16)
 	if _, err := rand.Read(reqIDBytes); err != nil {
 		return "", fmt.Errorf("failed to generate reqID: %w", err)
 	}
 	reqID := fmt.Sprintf("%x-%x-%x-%x-%x", reqIDBytes[0:4], reqIDBytes[4:6], reqIDBytes[6:8], reqIDBytes[8:10], reqIDBytes[10:])
 
-	url := fmt.Sprintf("%s/r/talk/%s/reqid-%s", OBSBaseURL, sid, reqID)
-
-	req, err := http.NewRequestWithContext(c.requestContext(), "POST", url, bytes.NewReader(data))
+	reqURL := fmt.Sprintf("%s/r/talk/%s/reqid-%s", OBSBaseURL, sid, reqID)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodPost, reqURL, bytes.NewReader(data))
 	if err != nil {
 		return "", fmt.Errorf("failed to create OBS request: %w", err)
 	}
 
-	// Construct X-Obs-Params header (base64 encoded JSON)
 	obsParams := map[string]string{
 		"ver":  "2.0",
 		"name": fmt.Sprintf("%d", time.Now().UnixMilli()),
@@ -747,14 +556,12 @@ func (c *Client) UploadOBSWithSID(data []byte, sid string) (string, error) {
 	obsParamsJSON, _ := json.Marshal(obsParams)
 	obsParamsB64 := base64.StdEncoding.EncodeToString(obsParamsJSON)
 
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-application", "CHROMEOS\t3.7.2\tChrome_OS")
+	dev := c.device()
+	req.Header.Set("User-Agent", dev.UserAgent())
+	req.Header.Set("x-line-application", dev.ApplicationHeader())
 	req.Header.Set("x-lal", "en_US")
-	// OBS expects application/octet-stream for binary uploads
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Obs-Params", obsParamsB64)
-
-	// Use the OBS-specific access token
 	req.Header.Set("x-line-access", obsToken)
 
 	resp, err := c.obsHTTPClient().Do(req)
@@ -764,42 +571,35 @@ func (c *Client) UploadOBSWithSID(data []byte, sid string) (string, error) {
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != 200 && resp.StatusCode != 201 {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return "", newHTTPError(resp.StatusCode, "OBS upload failed (%d): %s", resp.StatusCode, string(body))
 	}
 
-	// The OID is typically returned in the x-obs-oid header
 	oid := resp.Header.Get("x-obs-oid")
 	if oid == "" {
-		// Fallback: checks if reqID is used as OID or if body contains it (rare for this endpoint)
-		return "", fmt.Errorf("OBS upload succeeded but no x-obs-oid header returned")
+		return "", errors.New("OBS upload succeeded but no x-obs-oid header returned")
 	}
-
 	return oid, nil
 }
 
-// UploadOBSWithOID uploads data to a specific OID (used for preview/thumbnail uploads)
+// UploadOBSWithOID uploads data to a specific OID (used for preview/thumbnail uploads).
 func (c *Client) UploadOBSWithOID(data []byte, oid string) error {
 	return c.UploadOBSWithOIDAndSID(data, oid, "emi")
 }
 
-// UploadOBSWithOIDAndSID uploads data to a specific OID with a specific SID
+// UploadOBSWithOIDAndSID uploads data to a specific OID with a specific SID.
 func (c *Client) UploadOBSWithOIDAndSID(data []byte, oid string, sid string) error {
-	// First, acquire the OBS-specific encrypted access token
 	obsToken, err := c.AcquireEncryptedAccessToken()
 	if err != nil {
 		return fmt.Errorf("failed to acquire OBS token: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/r/talk/%s/%s", OBSBaseURL, sid, oid)
-
-	req, err := http.NewRequestWithContext(c.requestContext(), "POST", url, bytes.NewReader(data))
+	reqURL := fmt.Sprintf("%s/r/talk/%s/%s", OBSBaseURL, sid, oid)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodPost, reqURL, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("failed to create OBS request: %w", err)
 	}
 
-	// Construct X-Obs-Params header (base64 encoded JSON)
 	obsParams := map[string]string{
 		"ver":  "2.0",
 		"name": fmt.Sprintf("%d", time.Now().UnixMilli()),
@@ -808,8 +608,9 @@ func (c *Client) UploadOBSWithOIDAndSID(data []byte, oid string, sid string) err
 	obsParamsJSON, _ := json.Marshal(obsParams)
 	obsParamsB64 := base64.StdEncoding.EncodeToString(obsParamsJSON)
 
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-application", "CHROMEOS\t3.7.2\tChrome_OS")
+	dev := c.device()
+	req.Header.Set("User-Agent", dev.UserAgent())
+	req.Header.Set("x-line-application", dev.ApplicationHeader())
 	req.Header.Set("x-lal", "en_US")
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Obs-Params", obsParamsB64)
@@ -822,11 +623,9 @@ func (c *Client) UploadOBSWithOIDAndSID(data []byte, oid string, sid string) err
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != 200 && resp.StatusCode != 201 {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return newHTTPError(resp.StatusCode, "OBS upload failed (%d): %s", resp.StatusCode, string(body))
 	}
-
 	return nil
 }
 
@@ -847,10 +646,7 @@ func (c *Client) DownloadOBSWithSIDOptions(ctx context.Context, oid string, mess
 	return c.downloadOBSWithServiceAndSIDOptions(ctx, "talk", sid, oid, messageID, opts)
 }
 
-// DownloadOBSPublicResource downloads a public resource referenced by
-// message content metadata. LINE Chrome uses DOWNLOAD_URL directly, as a full
-// URL or as a path on the OBS host, and skips object_info.obs and the private
-// OBS authorization header mapper.
+// DownloadOBSPublicResource downloads a public resource referenced by message content metadata.
 func (c *Client) DownloadOBSPublicResource(ctx context.Context, resource string) ([]byte, error) {
 	parsed, err := url.Parse(resource)
 	if err != nil {
@@ -869,7 +665,7 @@ func (c *Client) DownloadOBSPublicResource(ctx context.Context, resource string)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create public OBS resource request: %w", err)
 	}
-	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("User-Agent", c.device().UserAgent())
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -899,15 +695,12 @@ func (c *Client) DownloadOBSPublicResource(ctx context.Context, resource string)
 	}
 }
 
-// DownloadOBSResource retrieves a non-talk resource using the service, SID,
-// and OID supplied by LINE metadata.
+// DownloadOBSResource retrieves a non-talk resource using the service, SID, and OID supplied by LINE metadata.
 func (c *Client) DownloadOBSResource(ctx context.Context, service, sid, oid, messageID string) ([]byte, error) {
 	return c.downloadOBSWithServiceAndSIDOptions(ctx, service, sid, oid, messageID, OBSDownloadOptions{})
 }
 
-// DownloadAlbumPreview retrieves the thumbnail referenced by an album post
-// notification. Album thumbnails use a dedicated TID and are authorized by the
-// notification's chatId through LINE's Chrome home channel token.
+// DownloadAlbumPreview retrieves the thumbnail referenced by an album post notification.
 func (c *Client) DownloadAlbumPreview(ctx context.Context, sid, oid, chatID, albumID string) ([]byte, error) {
 	if sid == "" || oid == "" || chatID == "" {
 		return nil, errors.New("album preview SID, OID and chat ID are required")
@@ -928,7 +721,7 @@ func (c *Client) DownloadAlbumPreview(ctx context.Context, sid, oid, chatID, alb
 	if err != nil {
 		return nil, fmt.Errorf("failed to create album preview request: %w", err)
 	}
-	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("User-Agent", c.device().UserAgent())
 	req.Header.Set("X-Line-ChannelToken", channelToken)
 	req.Header.Set("X-Line-Mid", chatID)
 	if albumID != "" {
@@ -964,7 +757,6 @@ func (c *Client) downloadOBSWithServiceAndSIDOptions(ctx context.Context, servic
 		return nil, errors.New("OBS service, SID, and OID are required")
 	}
 
-	// URL structure: https://obs.line-apps.com/r/{service}/{SID}/{OID}
 	obsURL := fmt.Sprintf(
 		"%s/r/%s/%s/%s",
 		OBSBaseURL,
@@ -987,9 +779,6 @@ func (c *Client) downloadOBSWithServiceAndSIDOptions(ctx context.Context, servic
 		return nil, fmt.Errorf("failed to acquire encrypted access token: %w", err)
 	}
 
-	// Chrome preflights object_info.obs before downloading media. This is
-	// important because a missing object and an object that is still encoding
-	// require different bridge behavior.
 	for attempt := 0; attempt <= obsMaxRetries; attempt++ {
 		err = c.checkOBSObjectReady(ctx, objectInfoURL, obsToken, messageID)
 		if err == nil {
@@ -1092,8 +881,9 @@ func (c *Client) newOBSDownloadRequest(ctx context.Context, requestURL, obsToken
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-line-application", lineApplicationHeader)
+	dev := c.device()
+	req.Header.Set("User-Agent", dev.UserAgent())
+	req.Header.Set("x-line-application", dev.ApplicationHeader())
 	if obsToken != "" {
 		req.Header.Set("x-line-access", obsToken)
 	}
@@ -1117,50 +907,41 @@ func waitForOBSRetry(ctx context.Context) error {
 	}
 }
 
-// this builds x-talk-meta
-// base64(json({"message": base64(thrift_message)}))
+// constructTalkMeta builds x-talk-meta: base64(json({"message": base64(thrift_message)})).
 func (c *Client) constructTalkMeta(messageID string) string {
-	// [field_type][field_id_16bit][string_length_32bit][string_bytes]...[stop_byte]
 	var buf bytes.Buffer
-
-	// Field 4 (id) - STRING type (0x0B)
-	buf.WriteByte(0x0B)                                          // TType.STRING
-	binary.Write(&buf, binary.BigEndian, uint16(4))              // field ID = 4
-	binary.Write(&buf, binary.BigEndian, uint32(len(messageID))) // string length
-	buf.WriteString(messageID)                                   // message ID
-
-	// required to send a valid struct
-	buf.WriteByte(0x0F)                              // TType.LIST
-	binary.Write(&buf, binary.BigEndian, uint16(27)) // field ID = 27
-	buf.WriteByte(0x0C)                              // element type = STRUCT
-	binary.Write(&buf, binary.BigEndian, uint32(0))  // list size = 0
-
+	buf.WriteByte(0x0B)
+	binary.Write(&buf, binary.BigEndian, uint16(4))
+	binary.Write(&buf, binary.BigEndian, uint32(len(messageID)))
+	buf.WriteString(messageID)
+	buf.WriteByte(0x0F)
+	binary.Write(&buf, binary.BigEndian, uint16(27))
+	buf.WriteByte(0x0C)
+	binary.Write(&buf, binary.BigEndian, uint32(0))
 	buf.WriteByte(0x00)
 
 	thriftB64 := base64.StdEncoding.EncodeToString(buf.Bytes())
-
 	metaJSON := map[string]string{"message": thriftB64}
 	metaBytes, _ := json.Marshal(metaJSON)
-
 	return base64.StdEncoding.EncodeToString(metaBytes)
 }
 
-func (c *Client) GetPageInfo(url string) (*PageInfoResult, error) {
+func (c *Client) GetPageInfo(targetURL string) (*PageInfoResult, error) {
 	apiURL := "https://legy-jp.line-apps.com/sc/api/v2/pageinfo/get"
-	req, err := http.NewRequestWithContext(c.requestContext(), "GET", apiURL, nil)
+	req, err := http.NewRequestWithContext(c.requestContext(), http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
 	}
 
+	dev := c.device()
 	q := req.URL.Query()
-	q.Add("url", url)
-	q.Add("caller", "LINE_CHROME")
+	q.Add("url", targetURL)
+	q.Add("caller", dev.PageInfoApp)
 	req.URL.RawQuery = q.Encode()
 
-	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("User-Agent", dev.UserAgent())
 	if c.AccessToken != "" {
 		req.Header.Set("x-line-access", c.AccessToken)
-		req.Header.Set("Cookie", fmt.Sprintf("lct=%s", c.AccessToken))
 	}
 
 	resp, err := c.HTTPClient.Do(req)
@@ -1169,7 +950,7 @@ func (c *Client) GetPageInfo(url string) (*PageInfoResult, error) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		return nil, newHTTPError(resp.StatusCode, "pageinfo request failed: %d", resp.StatusCode)
 	}
 
@@ -1177,10 +958,8 @@ func (c *Client) GetPageInfo(url string) (*PageInfoResult, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&wrapper); err != nil {
 		return nil, err
 	}
-
 	if wrapper.Code != 0 {
 		return nil, fmt.Errorf("pageinfo API error: %s", wrapper.Message)
 	}
-
 	return &wrapper.Result, nil
 }
