@@ -250,6 +250,13 @@ func IsUnauthorizedStatus(err error) bool {
 	if err == nil {
 		return false
 	}
+	if te, ok := asTalkExceptionError(err); ok {
+		switch te.Code {
+		case talkExceptionAuthenticationFailed, talkExceptionNotAvailableSession,
+			talkExceptionNotAuthorizedSession, talkExceptionNotAuthenticated:
+			return true
+		}
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "api error 401") ||
 		strings.Contains(msg, "api error 403") ||
@@ -355,11 +362,15 @@ const (
 )
 
 const (
-	talkExceptionDBFailed         = 2
-	talkExceptionExcessiveAccess  = 4
-	talkExceptionSystemError      = 15
-	talkExceptionInternalError    = 20
-	talkExceptionMaintenanceError = 33
+	talkExceptionAuthenticationFailed = 1
+	talkExceptionDBFailed             = 2
+	talkExceptionExcessiveAccess      = 4
+	talkExceptionNotAvailableSession  = 13
+	talkExceptionNotAuthorizedSession = 14
+	talkExceptionSystemError          = 15
+	talkExceptionNotAuthenticated     = 17
+	talkExceptionInternalError        = 20
+	talkExceptionMaintenanceError     = 33
 
 	talkExceptionE2EEUpdateReceiverKey  = 84
 	talkExceptionE2EEInvalidVersion     = 86
