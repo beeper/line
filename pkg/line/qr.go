@@ -123,16 +123,16 @@ func (c *Client) CheckQRCodeVerifiedContext(ctx context.Context, session string,
 }
 
 func (c *Client) VerifyQRCertificate(ctx context.Context, session, certificate string) (bool, error) {
-	if certificate == "" {
-		return false, nil
+	reqFields := []thrift.Field{
+		{ID: 1, Type: thrift.TypeString, Value: session},
+	}
+	if certificate != "" {
+		reqFields = append(reqFields, thrift.Field{ID: 2, Type: thrift.TypeString, Value: certificate})
 	}
 	_, err := c.callQR(ctx, "verifyCertificate", "", 0, thrift.Field{
-		ID:   1,
-		Type: thrift.TypeStruct,
-		Value: []thrift.Field{
-			{ID: 1, Type: thrift.TypeString, Value: session},
-			{ID: 2, Type: thrift.TypeString, Value: certificate},
-		},
+		ID:    1,
+		Type:  thrift.TypeStruct,
+		Value: reqFields,
 	})
 	var response *QRError
 	if errors.As(err, &response) && response.HTTPStatus == http.StatusBadRequest {
