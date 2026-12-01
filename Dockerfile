@@ -2,7 +2,7 @@
 
 ARG DOCKER_HUB="docker.io"
 
-FROM ${DOCKER_HUB}/golang:1.26-alpine3.23 AS builder
+FROM ${DOCKER_HUB}/golang:1.27-alpine3.23 AS builder
 
 RUN apk add --no-cache git build-base olm-dev
 
