@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -968,6 +969,17 @@ func mergeLoginKeyMaps(previous, current map[string]string) map[string]string {
 	return merged
 }
 
+func exportedKeyIDs(exported map[string]string) []int {
+	ids := make([]int, 0, len(exported))
+	for id := range exported {
+		if keyID, err := strconv.Atoi(id); err == nil {
+			ids = append(ids, keyID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
 func copyLoginE2EEKeyMetadata(dst, src *UserLoginMetadata) {
 	dst.EncryptedKeyChain = src.EncryptedKeyChain
 	dst.E2EEPublicKey = src.E2EEPublicKey
@@ -1046,7 +1058,11 @@ func (ll *LineEmailLogin) fetchLoginKeys(res *line.LoginResult, meta *UserLoginM
 	}
 	applyExportedLoginE2EEKeys(meta, res, exported)
 
-	ll.User.Bridge.Log.Info().Int("keys", len(exported)).Msg("Login: E2EE keys exported successfully")
+	ll.User.Bridge.Log.Info().
+		Int("keys", len(exported)).
+		Ints("key_ids", exportedKeyIDs(exported)).
+		Str("login_key_id", res.E2EEKeyID).
+		Msg("Login: E2EE keys exported successfully")
 	return mgr, nil
 }
 

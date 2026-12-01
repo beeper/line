@@ -593,7 +593,11 @@ func (lc *LineClient) markMissingE2EEKey(ctx context.Context, err error) {
 	}
 	lc.missingE2EEKeyMarked = true
 	needsSave := false
+	var ownKeyIDs []int
+	var loginKeyID string
 	if meta, ok := lc.UserLogin.Metadata.(*UserLoginMetadata); ok {
+		ownKeyIDs = exportedKeyIDs(meta.ExportedKeyMap)
+		loginKeyID = meta.E2EEKeyID
 		needsSave = !meta.ForceFullE2EELogin || meta.Certificate != ""
 		meta.ForceFullE2EELogin = true
 		meta.Certificate = ""
@@ -605,7 +609,15 @@ func (lc *LineClient) markMissingE2EEKey(ctx context.Context, err error) {
 		}
 	}
 	if lc.UserLogin.Bridge != nil {
-		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("LINE E2EE private key missing; marking login for full reconnect")
+		evt := lc.UserLogin.Bridge.Log.Warn().Err(err).
+			Ints("own_key_ids", ownKeyIDs).
+			Str("login_key_id", loginKeyID)
+		if lc.E2EE != nil {
+			if ownKeyID, _, errKey := lc.E2EE.MyKeyIDs(); errKey == nil {
+				evt = evt.Int("own_key_id", ownKeyID)
+			}
+		}
+		evt.Msg("LINE E2EE private key missing; marking login for full reconnect")
 	}
 	lc.sendMissingE2EEKeyState()
 }
