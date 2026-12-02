@@ -1,6 +1,6 @@
 module github.com/beeper/line
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/disintegration/imaging v1.6.2
@@ -12,12 +12,7 @@ require (
 	golang.org/x/crypto v0.59.0
 	golang.org/x/image v0.23.0
 	golang.org/x/net v0.62.0
-	maunium.net/go/mautrix v0.33.1-0.20261124181705-cd9fbdda8ed9
-)
-
-require (
-	github.com/niemeyer/pretty v0.0.0-20200227124842-a10e7caefd8e // indirect
-	gopkg.in/check.v1 v1.0.0-20200902074654-038fdea0a05b // indirect
+	maunium.net/go/mautrix v0.33.1-0.20261201134405-8ab817763b0e
 )
 
 require (
@@ -29,6 +24,7 @@ require (
 	github.com/lib/pq v1.12.3 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
+	github.com/niemeyer/pretty v0.0.0-20200227124842-a10e7caefd8e // indirect
 	github.com/petermattis/goid v0.0.0-20261109124353-7cfa343ad0ab // indirect
 	github.com/rs/xid v1.6.0 // indirect
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e // indirect
@@ -44,6 +40,7 @@ require (
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
+	gopkg.in/check.v1 v1.0.0-20200902074654-038fdea0a05b // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	maunium.net/go/mauflag v1.0.0 // indirect

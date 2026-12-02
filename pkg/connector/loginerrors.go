@@ -34,9 +34,10 @@ var (
 		StatusCode: http.StatusBadRequest,
 	}
 	ErrLoginTooManyAttempts = bridgev2.RespError{
-		ErrCode:    "DEV.HIGHEST.LINE.TOO_MANY_ATTEMPTS",
-		Err:        loginTooManyAttemptsReason,
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "DEV.HIGHEST.LINE.TOO_MANY_ATTEMPTS",
+		Err:            loginTooManyAttemptsReason,
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindRemoteLimit,
 	}
 	ErrLoginRejected = bridgev2.RespError{
 		ErrCode:    "DEV.HIGHEST.LINE.LOGIN_REJECTED",
@@ -60,7 +61,7 @@ func wrapLineLoginError(err error) error {
 	}
 	switch {
 	case errors.Is(err, line.ErrLoginVerificationExpired), line.IsQRLoginPollExpired(err):
-		mapped = ErrLoginVerificationFailed
+		mapped = ErrLoginVerificationFailed.WithLoginErrorKind(mautrix.LoginErrorKindAbandoned)
 	case isBlockedUserLoginError(reason):
 		mapped = ErrLoginTooManyAttempts
 	case details.HTTPStatus == http.StatusTooManyRequests:
@@ -68,7 +69,7 @@ func wrapLineLoginError(err error) error {
 	case (details.HTTPStatus == http.StatusUnauthorized || details.HTTPStatus == http.StatusForbidden) && !errors.As(err, new(*line.QRError)):
 		mapped = ErrLoginRejected
 	case line.IsQRLoginPollRejected(err):
-		mapped = ErrLoginVerificationFailed
+		mapped = ErrLoginVerificationFailed.WithLoginErrorKind(mautrix.LoginErrorKindAbandoned)
 		if reason != "" {
 			mapped = mapped.WithMessage("%s", reason)
 		}
