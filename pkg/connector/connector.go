@@ -868,12 +868,6 @@ func (ll *LineEmailLogin) finishLogin(ctx context.Context, res *line.LoginResult
 		retireLineLogin(ll.ExistingLogin)
 	}
 
-	if loginManager != nil {
-		if err := loginManager.SaveSecureDataToFile(loginSecureDataID(meta, string(ll.User.MXID)), map[string]any{"exportedKeyMap": meta.ExportedKeyMap}); err != nil {
-			ll.User.Bridge.Log.Warn().Err(err).Msg("Login: failed to save E2EE secure data")
-		}
-	}
-
 	go newClient.Connect(context.Background())
 
 	return &bridgev2.LoginStep{
@@ -930,13 +924,6 @@ func exportLoginE2EEKeys(res *line.LoginResult, client *line.Client) (*e2ee.Mana
 		}
 	}()
 	client.LoginAttempt = res.Attempt
-	ei3, err := client.GetEncryptedIdentityV3()
-	if err != nil {
-		return nil, nil, fmt.Errorf("get EncryptedIdentityV3: %w", err)
-	}
-	if err := mgr.InitStorage(ei3.WrappedNonce, ei3.KDFParameter1, ei3.KDFParameter2); err != nil {
-		return nil, nil, fmt.Errorf("init storage: %w", err)
-	}
 	exported, err := mgr.InitFromLoginKeyChain(res.E2EEPublicKey, res.EncryptedKeyChain)
 	if err != nil {
 		return nil, nil, fmt.Errorf("init from login keychain: %w", err)
@@ -1039,13 +1026,6 @@ func (ll *LineEmailLogin) restartLoginForNewE2EEKey(ctx context.Context, current
 
 func shouldPreserveExistingE2EEKeys(exportedKeys bool, existing *UserLoginMetadata) bool {
 	return !exportedKeys && existing != nil && len(existing.ExportedKeyMap) > 0 && !existing.ForceFullE2EELogin
-}
-
-func loginSecureDataID(meta *UserLoginMetadata, fallback string) string {
-	if meta.Mid != "" {
-		return meta.Mid
-	}
-	return fallback
 }
 
 func (ll *LineEmailLogin) fetchLoginKeys(res *line.LoginResult, meta *UserLoginMetadata, client *line.Client) (*e2ee.Manager, error) {

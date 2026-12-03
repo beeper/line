@@ -12,6 +12,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 
 	"github.com/beeper/line/pkg/line"
+	"github.com/beeper/line/pkg/thrift"
 )
 
 func TestParseLinePackURLEmoji(t *testing.T) {
@@ -80,18 +81,72 @@ func TestOwnedStickerPackRetriesFailedEmojiShop(t *testing.T) {
 		client := line.NewClient(token)
 		client.HTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			body, _ := io.ReadAll(req.Body)
-			resp := `{"code":0,"data":{"regionCode":"JP"}}`
-			switch {
-			case strings.Contains(string(body), `"stickershop"`):
-				resp = `{"code":0,"data":{"totalSize":0,"productList":[]}}`
-			case strings.Contains(string(body), `"sticonshop"`):
-				emojiCalls++
-				resp = `{"code":1,"message":"unavailable"}`
-				if emojiCalls > 1 {
-					resp = `{"code":0,"data":{"totalSize":1,"productList":[{"id":"5ac1bfd5040ab15980c9b435","latestVersion":3,"validUntil":-1,"productTypeSummary":{"sticonSummary":{"sticonResourceType":1}}}]}}`
+			method, args, err := thrift.ReadCompactReply(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var resp []byte
+			switch method {
+			case "getProfile":
+				resp, _ = thrift.WriteCompactReply("getProfile", 0, []thrift.Field{{
+					ID:    0,
+					Type:  thrift.TypeStruct,
+					Value: []thrift.Field{{ID: 12, Type: thrift.TypeString, Value: "JP"}},
+				}})
+			case "getOwnedProductSummaries":
+				if args.Str(2) == line.StickerShop {
+					resp, _ = thrift.WriteCompactReply("getOwnedProductSummaries", 0, []thrift.Field{{
+						ID:   0,
+						Type: thrift.TypeStruct,
+						Value: []thrift.Field{
+							{ID: 1, Type: thrift.TypeList, Value: thrift.List{ElemType: thrift.TypeStruct}},
+							{ID: 3, Type: thrift.TypeI32, Value: int32(0)},
+						},
+					}})
+				} else {
+					emojiCalls++
+					if emojiCalls == 1 {
+						resp, _ = thrift.WriteCompactReply("getOwnedProductSummaries", 0, []thrift.Field{{
+							ID:   1,
+							Type: thrift.TypeStruct,
+							Value: []thrift.Field{
+								{ID: 1, Type: thrift.TypeI32, Value: int32(1)},
+								{ID: 2, Type: thrift.TypeString, Value: "unavailable"},
+							},
+						}})
+					} else {
+						resp, _ = thrift.WriteCompactReply("getOwnedProductSummaries", 0, []thrift.Field{{
+							ID:   0,
+							Type: thrift.TypeStruct,
+							Value: []thrift.Field{
+								{
+									ID:   1,
+									Type: thrift.TypeList,
+									Value: thrift.List{
+										ElemType: thrift.TypeStruct,
+										Items: []any{[]thrift.Field{
+											{ID: 1, Type: thrift.TypeString, Value: "5ac1bfd5040ab15980c9b435"},
+											{ID: 21, Type: thrift.TypeI64, Value: int64(3)},
+											{ID: 94, Type: thrift.TypeI64, Value: int64(-1)},
+											{
+												ID:   93,
+												Type: thrift.TypeStruct,
+												Value: []thrift.Field{{
+													ID:    3,
+													Type:  thrift.TypeStruct,
+													Value: []thrift.Field{{ID: 3, Type: thrift.TypeI32, Value: int32(1)}},
+												}},
+											},
+										}},
+									},
+								},
+								{ID: 3, Type: thrift.TypeI32, Value: int32(1)},
+							},
+						}})
+					}
 				}
 			}
-			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(resp))}, nil
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(resp)))}, nil
 		})}
 		return client
 	}

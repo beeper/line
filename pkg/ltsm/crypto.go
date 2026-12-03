@@ -8,11 +8,40 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 
 	"golang.org/x/crypto/curve25519"
 )
+
+var ErrAbort = errors.New("ltsm: wasm abort")
+
+func GenerateKeyPair() (priv, pub []byte, err error) {
+	priv = make([]byte, 32)
+	if _, err = io.ReadFull(rand.Reader, priv); err != nil {
+		return nil, nil, fmt.Errorf("ltsm: generate private key: %w", err)
+	}
+	priv[0] &= 248
+	priv[31] &= 127
+	priv[31] |= 64
+	pub, err = curve25519.X25519(priv, curve25519.Basepoint)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ltsm: derive public key: %w", err)
+	}
+	return priv, pub, nil
+}
+
+func PublicKeyFromPrivate(priv []byte) ([]byte, error) {
+	if len(priv) != 32 {
+		return nil, fmt.Errorf("ltsm: invalid private key length (%d)", len(priv))
+	}
+	pub, err := curve25519.X25519(priv, curve25519.Basepoint)
+	if err != nil {
+		return nil, fmt.Errorf("ltsm: derive public key: %w", err)
+	}
+	return pub, nil
+}
 
 // Channel represents an E2EE channel between two parties.
 // It holds the shared secret from X25519 ECDH.
@@ -243,6 +272,79 @@ func deriveIVV1(sharedSecret, salt []byte) [16]byte {
 // Same formula as V1, just different salt size (16 bytes vs 8).
 func deriveKeyV2(sharedSecret, salt []byte) [32]byte {
 	return deriveKeyV1(sharedSecret, salt) // same KDF formula
+}
+
+func deriveKeyNoSalt(sharedSecret []byte) [32]byte {
+	return deriveKeyV1(sharedSecret, nil)
+}
+
+func deriveIVNoSalt(sharedSecret []byte) [16]byte {
+	return deriveIVV1(sharedSecret, nil)
+}
+
+func (ch *Channel) WrapGroupSharedKey(groupPrivKey []byte) ([]byte, error) {
+	if len(groupPrivKey) != 32 {
+		return nil, fmt.Errorf("ltsm: invalid group key length (%d)", len(groupPrivKey))
+	}
+	key := deriveKeyNoSalt(ch.SharedSecret[:])
+	iv := deriveIVNoSalt(ch.SharedSecret[:])
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, fmt.Errorf("ltsm: aes.NewCipher: %w", err)
+	}
+	padded := pkcs7Pad(groupPrivKey, aes.BlockSize)
+	out := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, iv[:]).CryptBlocks(out, padded)
+	return out, nil
+}
+
+func (ch *Channel) UnwrapGroupSharedKey(encrypted []byte) ([]byte, error) {
+	if len(encrypted) == 0 || len(encrypted)%aes.BlockSize != 0 {
+		return nil, fmt.Errorf("ltsm: invalid wrapped group key length (%d)", len(encrypted))
+	}
+	key := deriveKeyNoSalt(ch.SharedSecret[:])
+	iv := deriveIVNoSalt(ch.SharedSecret[:])
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, fmt.Errorf("ltsm: aes.NewCipher: %w", err)
+	}
+	plain := make([]byte, len(encrypted))
+	cipher.NewCBCDecrypter(block, iv[:]).CryptBlocks(plain, encrypted)
+	if unpadded, err := pkcs7Unpad(plain, aes.BlockSize); err == nil && len(unpadded) == 32 {
+		return unpadded, nil
+	}
+	if len(plain) == 32 {
+		return plain, nil
+	}
+	return nil, fmt.Errorf("ltsm: unexpected unwrapped group key length (%d)", len(plain))
+}
+
+func (ch *Channel) DecryptKeyChain(encrypted []byte) ([]byte, error) {
+	if len(encrypted) == 0 || len(encrypted)%aes.BlockSize != 0 {
+		return nil, fmt.Errorf("ltsm: invalid encrypted keychain length (%d)", len(encrypted))
+	}
+	key := deriveKeyNoSalt(ch.SharedSecret[:])
+	iv := deriveIVNoSalt(ch.SharedSecret[:])
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, fmt.Errorf("ltsm: aes.NewCipher: %w", err)
+	}
+	plain := make([]byte, len(encrypted))
+	cipher.NewCBCDecrypter(block, iv[:]).CryptBlocks(plain, encrypted)
+	if unpadded, err := pkcs7Unpad(plain, aes.BlockSize); err == nil {
+		return unpadded, nil
+	}
+	return plain, nil
+}
+
+func (ch *Channel) GenerateConfirmHash(encryptedKeyChain []byte) ([]byte, error) {
+	key := deriveKeyNoSalt(ch.SharedSecret[:])
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, fmt.Errorf("ltsm: aes.NewCipher: %w", err)
+	}
+	mac := computeMACv1(block, encryptedKeyChain)
+	return mac[:], nil
 }
 
 // --- V1 MAC ---
