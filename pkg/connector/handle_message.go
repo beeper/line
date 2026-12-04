@@ -320,7 +320,7 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 				}
 			} else {
 				// 1-1 Decryption
-				if pt, err := lc.E2EE.DecryptMessageV2(msg); err == nil {
+				if pt, err := lc.E2EE.DecryptMessageV2(msg, msg.From == lc.Mid || msg.From == string(lc.UserLogin.ID)); err == nil {
 					bodyText = pt
 					decryptionFailed = false
 				} else {
@@ -373,7 +373,7 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 									Msg("Failed to force-fetch peer key for retry")
 							}
 						}
-						if ptRetry, errRetry := lc.E2EE.DecryptMessageV2(msg); errRetry == nil {
+						if ptRetry, errRetry := lc.E2EE.DecryptMessageV2(msg, messageFromMe); errRetry == nil {
 							bodyText = ptRetry
 							decryptionFailed = false
 						} else {
