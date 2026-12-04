@@ -476,7 +476,7 @@ func (m *Manager) ensureChannelForEncrypt(chatID string, myKeyID, senderKeyID, r
 	return chanID, seq, nil
 }
 
-func (m *Manager) DecryptMessageV2(msg *line.Message) (string, error) {
+func (m *Manager) DecryptMessageV2(msg *line.Message, fromMe bool) (string, error) {
 	if len(msg.Chunks) < 5 {
 		return "", fmt.Errorf("not enough chunks")
 	}
@@ -512,7 +512,7 @@ func (m *Manager) DecryptMessageV2(msg *line.Message) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	chanID, err := m.channelFromKeyIDs(senderKeyID, receiverKeyID)
+	chanID, err := m.channelFromKeyIDs(senderKeyID, receiverKeyID, fromMe)
 	if err != nil {
 		return "", err
 	}
@@ -1065,7 +1065,7 @@ func (m *Manager) RegisterUnwrappedKey(rawKeyID, runnerKeyID int) {
 	m.keyByRawID[rawKeyID] = runnerKeyID
 }
 
-func (m *Manager) channelFromKeyIDs(senderKeyID, receiverKeyID int) (int, error) {
+func (m *Manager) channelFromKeyIDs(senderKeyID, receiverKeyID int, fromMe bool) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.errLocked(); err != nil {
@@ -1090,6 +1090,8 @@ func (m *Manager) channelFromKeyIDs(senderKeyID, receiverKeyID int) (int, error)
 	} else if id, ok := keyByRaw[receiverKeyID]; ok {
 		privRaw, pubRaw = receiverKeyID, senderKeyID
 		privKeyID = id
+	} else if fromMe {
+		return 0, &MissingOwnKeyError{KeyID: senderKeyID}
 	} else {
 		if _, ok := peerPub[senderKeyID]; ok {
 			return 0, &MissingOwnKeyError{KeyID: receiverKeyID}

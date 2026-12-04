@@ -41,13 +41,13 @@ func TestV1WireHeaderUsesV1DecryptWithoutMetadata(t *testing.T) {
 	}
 	msg := &line.Message{Chunks: chunks, From: "u-sender", To: "u-receiver"}
 	for i := 0; i < 1800; i++ {
-		got, err := m.DecryptMessageV2(msg)
+		got, err := m.DecryptMessageV2(msg, false)
 		if err != nil || got != plaintext {
 			t.Fatalf("V1 decrypt %d = (%q, %v)", i, got, err)
 		}
 	}
 	msg.ContentMetadata = map[string]string{"e2eeVersion": "2"}
-	if got, err := m.DecryptMessageV2(msg); err != nil || got != plaintext {
+	if got, err := m.DecryptMessageV2(msg, false); err != nil || got != plaintext {
 		t.Fatalf("V1 with misleading metadata = (%q, %v)", got, err)
 	}
 
@@ -63,7 +63,7 @@ func TestV1WireHeaderUsesV1DecryptWithoutMetadata(t *testing.T) {
 		repacked[0] = base64.StdEncoding.EncodeToString(append(salt, body[:n]...))
 		repacked[1] = base64.StdEncoding.EncodeToString(body[n:])
 		repackedMsg := &line.Message{Chunks: repacked, From: "u-sender", To: "u-receiver", ContentMetadata: map[string]string{"e2eeVersion": "1"}}
-		if got, err := m.DecryptMessageV2(repackedMsg); err != nil || got != plaintext {
+		if got, err := m.DecryptMessageV2(repackedMsg, false); err != nil || got != plaintext {
 			t.Fatalf("repacked V1 decrypt (body bytes %d) = (%q, %v)", n, got, err)
 		}
 	}
@@ -75,14 +75,14 @@ func TestV1WireHeaderUsesV1DecryptWithoutMetadata(t *testing.T) {
 	if err != nil || len(header) != 8 {
 		t.Fatalf("expected V1 fallback header, got %d bytes: %v", len(header), err)
 	}
-	if got, err := m.DecryptMessageV2(&line.Message{Chunks: fallback, From: "u-sender", To: "u-receiver"}); err != nil || got != plaintext {
+	if got, err := m.DecryptMessageV2(&line.Message{Chunks: fallback, From: "u-sender", To: "u-receiver"}, false); err != nil || got != plaintext {
 		t.Fatalf("V1 fallback decrypt = (%q, %v)", got, err)
 	}
 	for _, first := range []string{base64.StdEncoding.EncodeToString(make([]byte, 12)), "!!!", ""} {
 		invalid := *msg
 		invalid.Chunks = append([]string(nil), chunks...)
 		invalid.Chunks[0] = first
-		if _, err := m.DecryptMessageV2(&invalid); err == nil {
+		if _, err := m.DecryptMessageV2(&invalid, false); err == nil {
 			t.Fatal("invalid header was accepted")
 		}
 		if _, _, err := m.DecryptGroupMessage(&invalid, "c-test"); err == nil {
@@ -127,7 +127,7 @@ func TestChannelFromKeyIDsReturnsMissingOwnPrivateKeyWhenPeerKeyKnown(t *testing
 		keyByRawID: map[int]int{},
 	}
 
-	_, err := manager.channelFromKeyIDs(1513671, 5920082)
+	_, err := manager.channelFromKeyIDs(1513671, 5920082, false)
 	if !errors.Is(err, ErrMissingOwnPrivateKey) {
 		t.Fatalf("err = %v, want ErrMissingOwnPrivateKey", err)
 	}
