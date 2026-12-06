@@ -591,7 +591,11 @@ func (lc *LineClient) resolveMatrixReaction(ctx context.Context, msg *bridgev2.M
 	// An MXC the bridge knows as a LINE emoji (bridged or imported) can be sent as that emoji.
 	resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if sticon, err := lc.resolveSticker(resolveCtx, id.ContentURIString(key), nil, true); err == nil && sticon != nil {
+	sticon, err := lc.resolveSticker(resolveCtx, id.ContentURIString(key), nil, true)
+	if err != nil && !errors.Is(err, errStickerPackNotOwned) && !errors.Is(err, errStickerNotInPack) {
+		return lineReactionRef{}, wrapSendError(fmt.Errorf("resolve LINE emoji reaction: %w", err))
+	}
+	if sticon != nil {
 		return newLineReactionRef(sticonReactionType(sticon))
 	}
 	return lineReactionRef{}, unsupportedMatrixReactionError(key)

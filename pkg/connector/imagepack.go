@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"io"
@@ -24,6 +25,12 @@ import (
 )
 
 var _ bridgev2.StickerImportingNetworkAPI = (*LineClient)(nil)
+
+// Errors from resolveSticker that mean the account cannot send the sticker, not that the lookup failed.
+var (
+	errStickerPackNotOwned = errors.New("LINE sticker pack is not owned")
+	errStickerNotInPack    = errors.New("sticker does not belong to the LINE pack")
+)
 
 var lineAssetID = regexp.MustCompile(`^[0-9A-Za-z]{1,32}$`)
 
@@ -296,7 +303,7 @@ func (lc *LineClient) ownedStickerPack(ctx context.Context, packURL string, refr
 			break
 		}
 	}
-	return nil, nil, fmt.Errorf("LINE sticker pack is not owned")
+	return nil, nil, errStickerPackNotOwned
 }
 
 func stickerMXCKey(mxc id.ContentURIString) database.Key {
@@ -437,5 +444,5 @@ func (lc *LineClient) resolveSticker(ctx context.Context, mxc id.ContentURIStrin
 			return &sticker, nil
 		}
 	}
-	return nil, fmt.Errorf("sticker does not belong to the LINE pack")
+	return nil, errStickerNotInPack
 }
