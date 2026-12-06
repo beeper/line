@@ -76,4 +76,11 @@ func TestOutgoingSticonsFromMarkdownImages(t *testing.T) {
 	if metadata["REPLACE"] != want {
 		t.Fatalf("REPLACE = %s", metadata["REPLACE"])
 	}
+
+	// HTML tag names are case-insensitive.
+	content.FormattedBody = `<IMG data-mx-emoticon src="mxc://example.com/cat" alt="💪"> hi`
+	body, metadata, _ = outgoingText(context.Background(), content, resolve, func(id.UserID) (string, bool) { return "", false })
+	if body != "(emoji) hi" || metadata["REPLACE"] != want {
+		t.Fatalf("uppercase tag: body = %q, REPLACE = %s", body, metadata["REPLACE"])
+	}
 }

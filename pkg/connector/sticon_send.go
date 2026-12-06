@@ -28,7 +28,7 @@ func outgoingText(ctx context.Context, content *event.MessageEventContent, resol
 			mentioned[userID] = true
 		}
 	}
-	if content.Format != event.FormatHTML || (len(mentioned) == 0 && !strings.Contains(content.FormattedBody, "<img")) {
+	if content.Format != event.FormatHTML || (len(mentioned) == 0 && !strings.Contains(strings.ToLower(content.FormattedBody), "<img")) {
 		return roomMentionToLine(content, content.Body), nil, nil
 	}
 	type token struct {
