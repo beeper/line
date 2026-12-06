@@ -18,6 +18,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 
 	"github.com/beeper/line/pkg/line"
 )
@@ -584,10 +585,27 @@ func (lc *LineClient) resolveMatrixReaction(ctx context.Context, msg *bridgev2.M
 		return lineReactionRef{}, fmt.Errorf("get target message reactions: %w", err)
 	}
 	ref, ok := storedLineReactionForMatrixKey(key, reactions)
-	if !ok {
-		return lineReactionRef{}, unsupportedMatrixReactionError(key)
+	if ok {
+		return ref, nil
 	}
-	return ref, nil
+	// An MXC the bridge knows as a LINE emoji (bridged or imported) can be sent as that emoji.
+	resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if sticon, err := lc.resolveSticker(resolveCtx, id.ContentURIString(key), nil, true); err == nil && sticon != nil {
+		return newLineReactionRef(sticonReactionType(sticon))
+	}
+	return lineReactionRef{}, unsupportedMatrixReactionError(key)
+}
+
+func sticonReactionType(sticon *lineSticker) line.ReactionType {
+	version, _ := strconv.Atoi(sticon.Version)
+	resourceType := 1
+	if sticon.Option == "A" {
+		resourceType = 2
+	}
+	return line.ReactionType{PaidReactionType: &line.PaidReactionType{
+		ProductID: sticon.ProductID, EmojiID: sticon.ID, ResourceType: resourceType, Version: version,
+	}}
 }
 
 func unsupportedMatrixReactionError(key string) error {
