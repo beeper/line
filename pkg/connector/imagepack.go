@@ -303,6 +303,15 @@ func stickerMXCKey(mxc id.ContentURIString) database.Key {
 	return database.Key(fmt.Sprintf("line.sticker.mxc.%x", sha256.Sum256([]byte(mxc))))
 }
 
+// rememberSticker maps an uploaded MXC to its LINE sticker or emoji so it can be sent back natively.
+func (lc *LineClient) rememberSticker(ctx context.Context, mxc id.ContentURIString, bridged *event.BridgedSticker) {
+	if lc.UserLogin == nil || lc.UserLogin.Bridge == nil || lc.UserLogin.Bridge.DB == nil {
+		return
+	}
+	raw, _ := json.Marshal(bridged)
+	lc.UserLogin.Bridge.DB.KV.Set(ctx, stickerMXCKey(mxc), string(raw))
+}
+
 func (s lineSticker) asset() (string, string) {
 	if s.Sticon {
 		name := s.ID + ".png"
@@ -367,13 +376,7 @@ func (lc *LineClient) importSticker(ctx context.Context, sticker lineSticker) (*
 		return nil, err
 	}
 	bridged := &event.BridgedSticker{Network: "line", ID: sticker.ID, PackURL: linePackURL(sticker.ProductID, sticker.Sticon)}
-	raw, err := json.Marshal(bridged)
-	if err != nil {
-		return nil, err
-	}
-	kv := lc.UserLogin.Bridge.DB.KV
-	key := stickerMXCKey(mxc)
-	kv.Set(ctx, key, string(raw))
+	lc.rememberSticker(ctx, mxc, bridged)
 	return &event.ImagePackImage{
 		URL: mxc, Body: sticker.Body,
 		Info: &event.FileInfo{

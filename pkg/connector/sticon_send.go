@@ -28,7 +28,7 @@ func outgoingText(ctx context.Context, content *event.MessageEventContent, resol
 			mentioned[userID] = true
 		}
 	}
-	if content.Format != event.FormatHTML || (len(mentioned) == 0 && !strings.Contains(content.FormattedBody, "data-mx-emoticon")) {
+	if content.Format != event.FormatHTML || (len(mentioned) == 0 && !strings.Contains(content.FormattedBody, "<img")) {
 		return roomMentionToLine(content, content.Body), nil, nil
 	}
 	type token struct {
@@ -39,8 +39,9 @@ func outgoingText(ctx context.Context, content *event.MessageEventContent, resol
 	var tokens []token
 	resolved := make(map[id.ContentURIString]*lineSticker)
 	parser := *format.TextHTMLParser
-	parser.ImageConverter = func(src, alt, _, _, _ string, isEmoji bool) string {
-		if isEmoji {
+	// Any inline MXC image may be a known LINE emoji: Markdown images arrive without data-mx-emoticon.
+	parser.ImageConverter = func(src, alt, _, _, _ string, _ bool) string {
+		if strings.HasPrefix(src, "mxc://") {
 			mxc := id.ContentURIString(src)
 			sticon, ok := resolved[mxc]
 			if !ok {

@@ -53,3 +53,27 @@ func TestOutgoingSticonsFallsBackToBody(t *testing.T) {
 		}
 	}
 }
+
+func TestOutgoingSticonsFromMarkdownImages(t *testing.T) {
+	resolve := func(mxc id.ContentURIString) *lineSticker {
+		if mxc == "mxc://example.com/cat" {
+			return &lineSticker{ProductID: "p2", ID: "018", Version: "1", Body: "(emoji)", Sticon: true}
+		}
+		return nil
+	}
+	// Markdown images (as Beeper Desktop renders them) have no data-mx-emoticon attribute.
+	content := &event.MessageEventContent{
+		MsgType:       event.MsgText,
+		Body:          "hi",
+		Format:        event.FormatHTML,
+		FormattedBody: `<img src="mxc://example.com/cat" alt="💪"> hi <img src="https://example.com/x.png" alt="x">`,
+	}
+	body, metadata, _ := outgoingText(context.Background(), content, resolve, func(id.UserID) (string, bool) { return "", false })
+	if body != "(emoji) hi x" {
+		t.Fatalf("body = %q", body)
+	}
+	want := `{"sticon":{"resources":[{"S":0,"E":7,"productId":"p2","sticonId":"018","version":1,"resourceType":"STATIC"}]}}`
+	if metadata["REPLACE"] != want {
+		t.Fatalf("REPLACE = %s", metadata["REPLACE"])
+	}
+}
