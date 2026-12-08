@@ -173,7 +173,7 @@ func IsQRLoginPollExpired(err error) bool {
 		if response.Code == 10052 && (response.StatusCode == http.StatusGone || response.StatusCode == http.StatusRequestTimeout) {
 			return true
 		}
-		if response.ExceptionCode == 100 {
+		if response.poll && response.ExceptionCode == 100 {
 			return true
 		}
 	}
