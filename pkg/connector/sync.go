@@ -2297,9 +2297,7 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 			if !lc.syncRemoteProfile(ctx) {
 				return
 			}
-			if prev := lc.UserLogin.BridgeState.GetPrevUnsent(); prev.StateEvent != "" {
-				lc.UserLogin.BridgeState.Send(prev)
-			}
+			lc.resendConnectedStateIfConnected(ctx)
 		}()
 
 	case OpContactUpdate, OpNotifiedUpdateProfile:

@@ -296,7 +296,10 @@ func (c *Client) GetSettingsContext(ctx context.Context) (*Settings, error) {
 	if st == nil {
 		return nil, errors.New("getSettings returned empty result")
 	}
-	return &Settings{IdentityIdentifier: st.Str(41)}, nil
+	return &Settings{
+		IdentityProvider:   int(st.I32(40)),
+		IdentityIdentifier: st.Str(41),
+	}, nil
 }
 
 func (c *Client) UpdateSettingsAttributes2Context(ctx context.Context, reqSeq int64, attributes []int, settings Settings) error {

@@ -65,11 +65,14 @@ type Profile struct {
 // that controls whether another LINE client suppresses mobile notifications.
 const SettingsAttributeNotificationDisabledWithSub = 16
 
-// Settings contains the account-level values accepted by
-// TalkService/updateSettingsAttributes2. Pointer fields distinguish explicit
-// zero values from settings that should be omitted from the update.
+const IdentityProviderLINE = 1
+
+// Settings contains the account-level values returned by TalkService/getSettings
+// or accepted by TalkService/updateSettingsAttributes2. Pointer fields distinguish
+// explicit zero values from settings that should be omitted from the update.
 type Settings struct {
 	NotificationDisabledWithSub *bool  `json:"notificationDisabledWithSub,omitempty"`
+	IdentityProvider            int    `json:"identityProvider,omitempty"`
 	IdentityIdentifier          string `json:"identityIdentifier,omitempty"`
 }
 

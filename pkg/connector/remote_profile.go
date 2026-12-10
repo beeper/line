@@ -24,23 +24,31 @@ func (lc *LineClient) syncRemoteProfile(ctx context.Context) bool {
 
 	oldProfile := lc.UserLogin.RemoteProfile
 	remoteProfile := status.RemoteProfile{
-		Name:     profile.DisplayName,
+		Name:     oldProfile.Name,
 		Username: profile.UserID,
 		Email:    oldProfile.Email,
 		Avatar:   oldProfile.Avatar,
+	}
+	if profile.DisplayName != "" {
+		remoteProfile.Name = profile.DisplayName
 	}
 	_, settings, err := callLineResultUsing(lc, ctx, client, func(client *line.Client) (*line.Settings, error) {
 		return client.GetSettingsContext(ctx)
 	})
 	if err != nil || settings == nil {
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch own LINE settings")
-	} else {
+	} else if settings.IdentityProvider == line.IdentityProviderLINE {
 		remoteProfile.Email = settings.IdentityIdentifier
+	} else {
+		remoteProfile.Email = ""
+	}
+	if ctx.Err() != nil || lc.superseded.Load() || lc.isSessionInvalidated() {
+		return false
 	}
 	ghost, err := lc.UserLogin.Bridge.GetGhostByID(ctx, makeUserID(mid))
 	if err != nil {
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to get own LINE ghost")
-	} else {
+	} else if ghost != nil {
 		info := &bridgev2.UserInfo{
 			Identifiers: []string{mid},
 			Avatar:      lc.avatarFromPicturePath(profile.PicturePath),
@@ -50,6 +58,9 @@ func (lc *LineClient) syncRemoteProfile(ctx context.Context) bool {
 		}
 		ghost.UpdateInfo(ctx, info)
 		remoteProfile.Avatar = ghost.AvatarMXC
+	}
+	if ctx.Err() != nil || lc.superseded.Load() || lc.isSessionInvalidated() {
+		return false
 	}
 
 	changed := false
@@ -67,4 +78,20 @@ func (lc *LineClient) syncRemoteProfile(ctx context.Context) bool {
 		}
 	}
 	return changed
+}
+
+func (lc *LineClient) resendConnectedStateIfConnected(ctx context.Context) {
+	lc.recoverMu.Lock()
+	defer lc.recoverMu.Unlock()
+	lc.missingE2EEKeyMu.Lock()
+	defer lc.missingE2EEKeyMu.Unlock()
+	if ctx.Err() != nil || lc.superseded.Load() || lc.isSessionInvalidated() || lc.missingE2EEKeyMarked || !lc.hasAccessToken() || lc.UserLogin.BridgeState == nil {
+		return
+	}
+	if lc.UserLogin.BridgeState.GetPrevUnsent().StateEvent != status.StateConnected {
+		return
+	}
+	lc.UserLogin.BridgeState.Send(status.BridgeState{
+		StateEvent: status.StateConnected,
+	})
 }
