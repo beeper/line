@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"strings"
+	"time"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -13,8 +14,16 @@ type PortalMetadata struct {
 	NativeMuted bool `json:"native_muted,omitempty"`
 }
 
-// setNativeMute only sends LINE's mute state when it differs from the last one
-// LINE reported, so resyncs don't clear a mute set in Beeper.
+func nativeMutedUntil(muted bool) time.Time {
+	if muted {
+		return event.MutedForever
+	}
+	return bridgev2.Unmuted
+}
+
+// setNativeMute only applies LINE's mute state when it differs from the last one
+// LINE reported, so resyncs don't clear a mute set in Beeper. Existing rooms are
+// compared and muted inside the portal event loop so queued updates can't race.
 func (lc *LineClient) setNativeMute(ctx context.Context, info *bridgev2.ChatInfo, chatMid string, muted bool) {
 	if strings.HasPrefix(strings.ToLower(chatMid), "r") {
 		return
@@ -25,17 +34,24 @@ func (lc *LineClient) setNativeMute(ctx context.Context, info *bridgev2.ChatInfo
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", chatMid).Msg("Failed to get portal for mute sync")
 		return
 	}
-	if portal == nil || portal.MXID == "" || portal.Metadata.(*PortalMetadata).NativeMuted != muted {
-		mutedUntil := bridgev2.Unmuted
-		if muted {
-			mutedUntil = event.MutedForever
-		}
+	if portal == nil || portal.MXID == "" {
+		mutedUntil := nativeMutedUntil(muted)
 		info.UserLocal = &bridgev2.UserLocalPortalInfo{MutedUntil: &mutedUntil}
 	}
+	login := lc.UserLogin
 	info.ExtraUpdates = bridgev2.MergeExtraUpdaters(info.ExtraUpdates, func(ctx context.Context, portal *bridgev2.Portal) bool {
 		meta := portal.Metadata.(*PortalMetadata)
-		changed := meta.NativeMuted != muted
+		if meta.NativeMuted == muted {
+			return false
+		}
 		meta.NativeMuted = muted
-		return changed
+		if portal.MXID != "" && !portal.Bridge.Config.MuteOnlyOnCreate {
+			if dp := login.User.DoublePuppet(ctx); dp != nil {
+				if err := dp.MuteRoom(ctx, portal.MXID, nativeMutedUntil(muted)); err != nil {
+					login.Log.Err(err).Str("chat_mid", chatMid).Msg("Failed to apply LINE mute")
+				}
+			}
+		}
+		return true
 	})
 }
