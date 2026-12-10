@@ -24,7 +24,7 @@ type deleteChatTestMatrix struct {
 	bridgev2.MatrixConnector
 }
 
-func (*deleteChatTestMatrix) Init(*bridgev2.Bridge)           {}
+func (*deleteChatTestMatrix) Init(*bridgev2.Bridge)         {}
 func (*deleteChatTestMatrix) BotIntent() bridgev2.MatrixAPI { return nil }
 
 func encodeTestMessageBoxesByIDsReply(t *testing.T, boxes map[string][]thrift.Field) []byte {
