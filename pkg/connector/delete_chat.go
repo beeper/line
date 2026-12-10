@@ -230,6 +230,17 @@ func (lc *LineClient) forgetActiveMessageBox(mid string, upTo *big.Int) bool {
 	return true
 }
 
+func (lc *LineClient) restoreActiveMessageBox(mid string, lastID *big.Int) {
+	lc.activeMessageBoxesMu.Lock()
+	defer lc.activeMessageBoxesMu.Unlock()
+	if lc.activeMessageBoxes == nil {
+		lc.activeMessageBoxes = make(map[string]*big.Int)
+	}
+	if _, tracked := lc.activeMessageBoxes[mid]; !tracked {
+		lc.activeMessageBoxes[mid] = lastID
+	}
+}
+
 func (lc *LineClient) pollMessageBoxRemovals(ctx context.Context) {
 	defer lc.wg.Done()
 	ticker := time.NewTicker(messageBoxDeletePollInterval)
@@ -305,7 +316,8 @@ func (lc *LineClient) reconcileMessageBoxes(ctx context.Context, boxes []line.Me
 			continue
 		}
 		log := lc.UserLogin.Log.With().Str("chat_mid", mid).Stringer("cutoff", cutoff).Logger()
-		if err := lc.saveChatDeletion(ctx, mid, cutoff.String()); err != nil {
+		if err := lc.saveChatDeletion(context.WithoutCancel(ctx), mid, cutoff.String()); err != nil {
+			lc.restoreActiveMessageBox(mid, cutoff)
 			log.Err(err).Msg("Failed to save deletion of chat removed on another device")
 			continue
 		}
