@@ -110,6 +110,7 @@ type LineClient struct {
 	forcedLogoutSent       bool
 
 	contactRefreshMu   sync.Mutex
+	remoteProfileMu    sync.Mutex
 	prefetchMessagesMu sync.Mutex
 
 	// cacheMu protects peerKeys, blockedUsers, contactCache, mediaFlowCache,
@@ -826,6 +827,10 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 	// default. Explicitly clear that setting once per bridge connection so the
 	// user's phone continues receiving notifications.
 	lc.configurePhoneNotifications(ctx)
+	if ctx.Err() != nil {
+		return false
+	}
+	lc.syncRemoteProfile(ctx)
 	if ctx.Err() != nil {
 		return false
 	}

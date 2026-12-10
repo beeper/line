@@ -30,6 +30,8 @@ const (
 
 const OpNotifiedDeleteOtherFromChat OperationType = 133
 
+const OpUpdateProfile OperationType = 1
+
 const OpNotifiedUpdateProfile OperationType = 2
 
 const (
