@@ -2559,7 +2559,9 @@ func (lc *LineClient) refreshContact(ctx context.Context, mid string) {
 		Name:   &name,
 		Avatar: lc.avatarFromPicturePath(contact.PicturePath),
 	}
-	lc.setNativeMute(ctx, dmInfo, mid, contact.NotificationDisabled())
+	if contact.HasSettings {
+		lc.setNativeMute(ctx, dmInfo, mid, contact.NotificationDisabled())
+	}
 	lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventChatResync,
@@ -2704,7 +2706,7 @@ func (lc *LineClient) syncSingleChat(ctx context.Context, op line.Operation) {
 	info := &bridgev2.ChatInfo{
 		Avatar: lc.avatarFromPicturePath(chat.PicturePath),
 	}
-	if chat.Extra.GroupExtra != nil && !strings.HasPrefix(strings.ToLower(chat.ChatMid), "r") {
+	if chat.Extra.GroupExtra != nil {
 		lc.setNativeMute(ctx, info, chat.ChatMid, chat.NotificationDisabled)
 	}
 

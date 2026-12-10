@@ -1132,6 +1132,7 @@ func decodeContact(st thrift.Struct) Contact {
 		DisplayNameOverridden: st.Str(27),
 		PicturePath:           st.Str(37),
 		Settings:              st.I64(36),
+		HasSettings:           st.Has(36),
 	}
 }
 

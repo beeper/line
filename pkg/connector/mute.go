@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"strings"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -15,6 +16,9 @@ type PortalMetadata struct {
 // setNativeMute only sends LINE's mute state when it differs from the last one
 // LINE reported, so resyncs don't clear a mute set in Beeper.
 func (lc *LineClient) setNativeMute(ctx context.Context, info *bridgev2.ChatInfo, chatMid string, muted bool) {
+	if strings.HasPrefix(strings.ToLower(chatMid), "r") {
+		return
+	}
 	portalKey := networkid.PortalKey{ID: makePortalID(chatMid), Receiver: lc.UserLogin.ID}
 	portal, err := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, portalKey)
 	if err != nil {

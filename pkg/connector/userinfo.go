@@ -281,7 +281,7 @@ func (lc *LineClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) 
 			}),
 		},
 	}
-	if contactErr == nil {
+	if contactErr == nil && contact.HasSettings {
 		lc.setNativeMute(ctx, info, mid, contact.NotificationDisabled())
 	}
 	return info, nil

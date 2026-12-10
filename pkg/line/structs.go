@@ -209,6 +209,7 @@ type Contact struct {
 	StatusMessage         string `json:"statusMessage"`
 	PicturePath           string `json:"picturePath"`
 	Settings              int64  `json:"settings"`
+	HasSettings           bool   `json:"-"`
 }
 
 const ContactSettingNotificationDisabled = 1
