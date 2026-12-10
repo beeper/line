@@ -25,7 +25,7 @@ func (h *Handler) ConvertCall(data line.Message, relatesTo *event.RelatesTo, fro
 
 	var body string
 	switch {
-	case data.ContentMetadata["TYPE"] == "G":
+	case data.ContentMetadata["GC_EVT_TYPE"] != "":
 		switch data.ContentMetadata["GC_EVT_TYPE"] {
 		case "S":
 			body = fmt.Sprintf("Group %s call started", strings.ToLower(callType))

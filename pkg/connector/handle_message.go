@@ -195,8 +195,15 @@ func isBridgeableContentType(msg *line.Message) bool {
 	if msg == nil {
 		return false
 	}
-	if isPostNotification(msg) || isCallMessage(msg) {
+	if isPostNotification(msg) {
 		return true
+	}
+	if isCallMessage(msg) {
+		switch msg.ContentMetadata["GC_EVT_TYPE"] {
+		case "", "S", "E":
+			return true
+		}
+		return false
 	}
 	switch ContentType(msg.ContentType) {
 	case ContentSystem, ContentPresence:
