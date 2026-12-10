@@ -1415,11 +1415,7 @@ func (lc *LineClient) chatToChatInfo(ctx context.Context, chat *line.Chat, exclu
 		info.Members.PowerLevels = lineGroupPowerLevels()
 	}
 	if chat.Extra.GroupExtra != nil {
-		mutedUntil := bridgev2.Unmuted
-		if chat.NotificationDisabled {
-			mutedUntil = event.MutedForever
-		}
-		info.UserLocal = &bridgev2.UserLocalPortalInfo{MutedUntil: &mutedUntil}
+		lc.setNativeMute(ctx, info, chat.ChatMid, chat.NotificationDisabled)
 	}
 	// GetChats can omit self from both lists, so only confirmed membership clears a request.
 	if selfInvitePending {
@@ -2558,17 +2554,19 @@ func (lc *LineClient) refreshContact(ctx context.Context, mid string) {
 	}
 	dmType := database.RoomTypeDM
 	portalKey := networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID}
+	dmInfo := &bridgev2.ChatInfo{
+		Type:   &dmType,
+		Name:   &name,
+		Avatar: lc.avatarFromPicturePath(contact.PicturePath),
+	}
+	lc.setNativeMute(ctx, dmInfo, mid, contact.NotificationDisabled())
 	lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventChatResync,
 			PortalKey: portalKey,
 			Timestamp: time.Now(),
 		},
-		ChatInfo: &bridgev2.ChatInfo{
-			Type:   &dmType,
-			Name:   &name,
-			Avatar: lc.avatarFromPicturePath(contact.PicturePath),
-		},
+		ChatInfo: dmInfo,
 	})
 	lc.refreshGroupsForContact(ctx, mid)
 }
@@ -2703,6 +2701,12 @@ func (lc *LineClient) syncSingleChat(ctx context.Context, op line.Operation) {
 	chat := chatsResp.Chats[0]
 
 	portalKey := networkid.PortalKey{ID: makePortalID(chat.ChatMid), Receiver: lc.UserLogin.ID}
+	info := &bridgev2.ChatInfo{
+		Avatar: lc.avatarFromPicturePath(chat.PicturePath),
+	}
+	if chat.Extra.GroupExtra != nil && !strings.HasPrefix(strings.ToLower(chat.ChatMid), "r") {
+		lc.setNativeMute(ctx, info, chat.ChatMid, chat.NotificationDisabled)
+	}
 
 	// Use ChatInfoChange to only update avatar (and other non-name metadata).
 	// Name updates are handled by handleGroupRename from contentType=18 messages,
@@ -2715,9 +2719,7 @@ func (lc *LineClient) syncSingleChat(ctx context.Context, op line.Operation) {
 			Timestamp: time.Now(),
 		},
 		ChatInfoChange: &bridgev2.ChatInfoChange{
-			ChatInfo: &bridgev2.ChatInfo{
-				Avatar: lc.avatarFromPicturePath(chat.PicturePath),
-			},
+			ChatInfo: info,
 		},
 	})
 }

@@ -112,8 +112,10 @@ type Config struct {
 
 func (lc *LineConnector) GetDBMetaTypes() database.MetaTypes {
 	return database.MetaTypes{
-		Portal: nil,
-		Ghost:  nil,
+		Portal: func() any {
+			return &PortalMetadata{}
+		},
+		Ghost: nil,
 		Message: func() any {
 			return &MessageMetadata{}
 		},
