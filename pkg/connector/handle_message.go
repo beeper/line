@@ -458,7 +458,7 @@ func (lc *LineClient) convertLineMessage(ctx context.Context, portal *bridgev2.P
 	case ContentLocation:
 		return h.ConvertLocation(data, decryptedBody, replyRelatesTo)
 	case ContentContact:
-		if data.ContentMetadata["vCard"] != "" {
+		if data.ContentMetadata["vCard"] != "" && data.ContentMetadata["mid"] == "" {
 			return h.ConvertDeviceContact(ctx, portal, intent, data, unwrappedText, replyRelatesTo)
 		}
 		return h.ConvertContact(data, lc.contactCardMXID(data.ContentMetadata["mid"]), replyRelatesTo)
