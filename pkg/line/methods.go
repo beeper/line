@@ -1237,6 +1237,9 @@ func decodeMessageBox(st thrift.Struct) MessageBox {
 	if lastSeen := st.I64(5); lastSeen != 0 {
 		mb.LastSeenMessageID = strconv.FormatInt(lastSeen, 10)
 	}
+	if lastRemoved := st.I64(8); lastRemoved > 0 {
+		mb.LastRemovedMessageID = strconv.FormatInt(lastRemoved, 10)
+	}
 	if ld := st.Struct(4); ld != nil {
 		mb.LastDeliveredMessageID = &MessageIDWrapper{
 			DeliveredTime: json.Number(strconv.FormatInt(ld.I64(1), 10)),
