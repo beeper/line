@@ -123,7 +123,7 @@ var (
 
 func (lc *LineClient) getMessageBoxesWithRecovery(ctx context.Context, opts line.MessageBoxesOptions) (*line.MessageBoxesResponse, error) {
 	_, res, err := callLineResult(lc, ctx, func(client *line.Client) (*line.MessageBoxesResponse, error) {
-		return client.GetMessageBoxes(opts)
+		return client.GetMessageBoxesContext(ctx, opts)
 	})
 	return res, err
 }
@@ -131,6 +131,7 @@ func (lc *LineClient) getMessageBoxesWithRecovery(ctx context.Context, opts line
 func (lc *LineClient) fetchAllMessageBoxes(ctx context.Context, opts line.MessageBoxesOptions) ([]line.MessageBox, error) {
 	var boxes []line.MessageBox
 	seenCursors := make(map[string]struct{})
+	epoch := lc.activeMessageBoxEpoch()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -141,7 +142,13 @@ func (lc *LineClient) fetchAllMessageBoxes(ctx context.Context, opts line.Messag
 		}
 		lc.saveMessageBoxRemovals(ctx, res.MessageBoxes)
 		boxes = append(boxes, res.MessageBoxes...)
-		if !res.HasNext || len(res.MessageBoxes) == 0 {
+		if !res.HasNext {
+			if opts.ActiveOnly && !opts.UnreadOnly {
+				lc.reconcileMessageBoxes(ctx, boxes, epoch)
+			}
+			return boxes, nil
+		}
+		if len(res.MessageBoxes) == 0 {
 			return boxes, nil
 		}
 
@@ -2538,9 +2545,11 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 			if (opType == OpSendMessage && isOBSMedia) || (opType == OpSendContent && !isOBSMedia) {
 				return
 			}
-			if lc.shouldSkipDeletedChat(portalMIDForMessage(op.Message, op.Type), op.Message.ID) {
+			chatMID := portalMIDForMessage(op.Message, op.Type)
+			if lc.shouldSkipDeletedChat(chatMID, op.Message.ID) {
 				return
 			}
+			lc.noteActiveMessageBox(chatMID, op.Message.ID)
 			if ContentType(op.Message.ContentType) == ContentSystem {
 				lc.handleSystemMessage(op)
 			} else {
@@ -2879,6 +2888,7 @@ func (lc *LineClient) handleSelfLeave(chatMid string) {
 }
 
 func (lc *LineClient) handleSelfLeaveWithSender(chatMid string, changeSender bridgev2.EventSender) {
+	lc.forgetActiveMessageBox(chatMid, nil)
 	lc.cacheMu.Lock()
 	delete(lc.groupMemberCache, chatMid)
 	lc.cacheMu.Unlock()
