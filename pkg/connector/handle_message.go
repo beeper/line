@@ -187,22 +187,26 @@ func (lc *LineClient) queueIncomingMessage(msg *line.Message, opType int) bool {
 }
 
 // isBridgeableContentType reports whether an inbound LINE message should be
-// bridged to Matrix. System messages (group created, member invited, etc.),
-// group call events and presence are skipped, but post and call notifications
-// are let through regardless of content type because LINE may wrap them in
-// non-standard content types.
+// bridged to Matrix. System messages (group created, member invited, etc.)
+// and presence are skipped, but post and call notifications are let through
+// regardless of content type because LINE may wrap them in non-standard
+// content types.
 func isBridgeableContentType(msg *line.Message) bool {
 	if msg == nil {
 		return false
 	}
-	if isPostNotification(msg) || msg.ContentMetadata["ORGCONTP"] == "CALL" {
+	if isPostNotification(msg) || isCallMessage(msg) {
 		return true
 	}
 	switch ContentType(msg.ContentType) {
-	case ContentSystem, ContentCall, ContentPresence:
+	case ContentSystem, ContentPresence:
 		return false
 	}
 	return true
+}
+
+func isCallMessage(msg *line.Message) bool {
+	return ContentType(msg.ContentType) == ContentCall || msg.ContentMetadata["ORGCONTP"] == "CALL"
 }
 
 // isPostNotification reports whether a LINE message represents a note, album,
@@ -438,8 +442,7 @@ func (lc *LineClient) convertLineMessage(ctx context.Context, portal *bridgev2.P
 
 	h := lc.newMessageHandler()
 
-	// Handle call events (ORGCONTP == "CALL")
-	if data.ContentMetadata["ORGCONTP"] == "CALL" {
+	if isCallMessage(&data) {
 		return h.ConvertCall(data, replyRelatesTo, lc.isOwnMID(data.From))
 	}
 

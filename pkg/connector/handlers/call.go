@@ -15,7 +15,7 @@ import (
 func (h *Handler) ConvertCall(data line.Message, relatesTo *event.RelatesTo, fromMe bool) (*bridgev2.ConvertedMessage, error) {
 	callType := "Voice"
 	beeperCallType := event.BeeperActionMessageCallTypeVoice
-	if data.ContentMetadata["TYPE"] == "V" {
+	if data.ContentMetadata["TYPE"] == "V" || data.ContentMetadata["GC_MEDIA_TYPE"] == "VIDEO" {
 		callType = "Video"
 		beeperCallType = event.BeeperActionMessageCallTypeVideo
 	}
@@ -25,6 +25,15 @@ func (h *Handler) ConvertCall(data line.Message, relatesTo *event.RelatesTo, fro
 
 	var body string
 	switch {
+	case data.ContentMetadata["TYPE"] == "G":
+		switch data.ContentMetadata["GC_EVT_TYPE"] {
+		case "S":
+			body = fmt.Sprintf("Group %s call started", strings.ToLower(callType))
+		case "E":
+			body = "Group call ended"
+		default:
+			return nil, nil
+		}
 	case duration > 0:
 		mins := duration / 60
 		secs := duration % 60
