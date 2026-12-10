@@ -13,7 +13,6 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/disintegration/imaging"
 	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/ptr"
 	_ "golang.org/x/image/bmp"
@@ -188,9 +187,12 @@ func convertGroupPicture(ctx context.Context, data []byte, mimeType string) ([]b
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	img, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
+	img, format, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
+	}
+	if format == "jpeg" {
+		img = applyOrientation(img, jpegEXIFOrientation(data))
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, err
