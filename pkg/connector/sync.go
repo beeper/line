@@ -2294,8 +2294,11 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 		lc.wg.Add(1)
 		go func() {
 			defer lc.wg.Done()
-			if lc.syncRemoteProfile(ctx) {
-				lc.sendConnectedStateIfCurrent(ctx)
+			if !lc.syncRemoteProfile(ctx) {
+				return
+			}
+			if prev := lc.UserLogin.BridgeState.GetPrevUnsent(); prev.StateEvent != "" {
+				lc.UserLogin.BridgeState.Send(prev)
 			}
 		}()
 
