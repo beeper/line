@@ -69,7 +69,8 @@ const SettingsAttributeNotificationDisabledWithSub = 16
 // TalkService/updateSettingsAttributes2. Pointer fields distinguish explicit
 // zero values from settings that should be omitted from the update.
 type Settings struct {
-	NotificationDisabledWithSub *bool `json:"notificationDisabledWithSub,omitempty"`
+	NotificationDisabledWithSub *bool  `json:"notificationDisabledWithSub,omitempty"`
+	IdentityIdentifier          string `json:"identityIdentifier,omitempty"`
 }
 
 type Operation struct {

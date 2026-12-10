@@ -829,6 +829,10 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
+	lc.syncRemoteProfile(ctx)
+	if ctx.Err() != nil {
+		return false
+	}
 
 	mgr, err := e2ee.NewManager()
 	if err != nil {

@@ -287,6 +287,18 @@ func (c *Client) SendMessage(reqSeq int64, msg *Message) (*Message, error) {
 	return decodeMessage(st), nil
 }
 
+func (c *Client) GetSettingsContext(ctx context.Context) (*Settings, error) {
+	reply, err := c.callTalk(ctx, "getSettings", thrift.Field{ID: 1, Type: thrift.TypeI32, Value: int32(2)})
+	if err != nil {
+		return nil, err
+	}
+	st := reply.Struct(0)
+	if st == nil {
+		return nil, errors.New("getSettings returned empty result")
+	}
+	return &Settings{IdentityIdentifier: st.Str(41)}, nil
+}
+
 func (c *Client) UpdateSettingsAttributes2Context(ctx context.Context, reqSeq int64, attributes []int, settings Settings) error {
 	var settingsFields []thrift.Field
 	if settings.NotificationDisabledWithSub != nil {
