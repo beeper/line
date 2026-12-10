@@ -110,6 +110,7 @@ type LineClient struct {
 	forcedLogoutSent       bool
 
 	contactRefreshMu   sync.Mutex
+	remoteProfileMu    sync.Mutex
 	prefetchMessagesMu sync.Mutex
 
 	// cacheMu protects peerKeys, blockedUsers, contactCache, mediaFlowCache,

@@ -9,13 +9,15 @@ import (
 	"github.com/beeper/line/pkg/line"
 )
 
-func (lc *LineClient) syncRemoteProfile(ctx context.Context) {
+func (lc *LineClient) syncRemoteProfile(ctx context.Context) bool {
+	lc.remoteProfileMu.Lock()
+	defer lc.remoteProfileMu.Unlock()
 	client, profile, err := callLineResult(lc, ctx, func(client *line.Client) (*line.Profile, error) {
 		return client.GetProfileContext(ctx)
 	})
 	if err != nil || profile == nil {
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch own LINE profile")
-		return
+		return false
 	}
 	mid := lc.midOrFallback()
 	lc.setCachedContact(mid, line.Contact{Mid: mid, DisplayName: profile.DisplayName, PicturePath: profile.PicturePath})
@@ -64,4 +66,5 @@ func (lc *LineClient) syncRemoteProfile(ctx context.Context) {
 			lc.UserLogin.Bridge.Log.Err(err).Msg("Failed to save LINE remote profile")
 		}
 	}
+	return changed
 }
