@@ -44,14 +44,16 @@ func (lc *LineClient) setNativeMute(ctx context.Context, info *bridgev2.ChatInfo
 		if meta.NativeMuted == muted {
 			return false
 		}
-		meta.NativeMuted = muted
 		if portal.MXID != "" && !portal.Bridge.Config.MuteOnlyOnCreate {
-			if dp := login.User.DoublePuppet(ctx); dp != nil {
-				if err := dp.MuteRoom(ctx, portal.MXID, nativeMutedUntil(muted)); err != nil {
-					login.Log.Err(err).Str("chat_mid", chatMid).Msg("Failed to apply LINE mute")
-				}
+			dp := login.User.DoublePuppet(ctx)
+			if dp == nil {
+				return false
+			} else if err := dp.MuteRoom(ctx, portal.MXID, nativeMutedUntil(muted)); err != nil {
+				login.Log.Err(err).Str("chat_mid", chatMid).Msg("Failed to apply LINE mute")
+				return false
 			}
 		}
+		meta.NativeMuted = muted
 		return true
 	})
 }
