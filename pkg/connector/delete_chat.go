@@ -173,7 +173,26 @@ func (lc *LineClient) saveMessageBoxRemovals(ctx context.Context, boxes []line.M
 			continue
 		}
 		log.Info().Msg("Chat was removed on another device before sync")
+		if messageBoxRemoved(box) {
+			lc.queueExistingPortalDelete(ctx, box.ID)
+		}
 	}
+}
+
+func (lc *LineClient) queueExistingPortalDelete(ctx context.Context, mid string) {
+	portalKey := networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID}
+	if portal, err := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil || portal == nil || portal.MXID == "" {
+		return
+	}
+	lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatDelete{
+		EventMeta: simplevent.EventMeta{
+			Type:      bridgev2.RemoteEventChatDelete,
+			PortalKey: portalKey,
+			Sender:    lc.eventSenderForMID(string(lc.UserLogin.ID)),
+			Timestamp: time.Now(),
+		},
+		OnlyForMe: true,
+	})
 }
 
 // LINE sends sub-devices no operation when a chat is deleted in the native app, so removals are polled.
@@ -322,18 +341,6 @@ func (lc *LineClient) reconcileMessageBoxes(ctx context.Context, boxes []line.Me
 			continue
 		}
 		log.Info().Msg("Chat removed on another device (detected via message box sync)")
-		portalKey := networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID}
-		if portal, err := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil || portal == nil || portal.MXID == "" {
-			continue
-		}
-		lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatDelete{
-			EventMeta: simplevent.EventMeta{
-				Type:      bridgev2.RemoteEventChatDelete,
-				PortalKey: portalKey,
-				Sender:    lc.eventSenderForMID(string(lc.UserLogin.ID)),
-				Timestamp: time.Now(),
-			},
-			OnlyForMe: true,
-		})
+		lc.queueExistingPortalDelete(ctx, mid)
 	}
 }
