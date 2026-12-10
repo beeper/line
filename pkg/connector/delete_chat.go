@@ -319,10 +319,13 @@ func (lc *LineClient) reconcileMessageBoxes(ctx context.Context, boxes []line.Me
 		maps.Copy(confirmed, res)
 	}
 	for mid, previous := range candidates {
-		box := confirmed[mid]
-		if !messageBoxRemoved(box) || lc.isUserBlocked(mid) {
-			// Still live but omitted from activeOnly: stop tracking it rather than re-checking every poll.
-			lc.forgetActiveMessageBox(mid, messageIDValue(lastDeliveredMessageID(box)))
+		box, ok := confirmed[mid]
+		if !ok || messageIDValue(box.LastRemovedMessageID) == nil || !messageBoxRemoved(box) || lc.isUserBlocked(mid) {
+			upTo := previous
+			if delivered := messageIDValue(lastDeliveredMessageID(box)); delivered != nil && (upTo == nil || delivered.Cmp(upTo) > 0) {
+				upTo = delivered
+			}
+			lc.forgetActiveMessageBox(mid, upTo)
 			continue
 		}
 		cutoff := previous
