@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -85,6 +86,10 @@ type LineClient struct {
 
 	deletedChatsMu sync.Mutex
 	deletedChats   map[string]string
+
+	activeMessageBoxesMu    sync.Mutex
+	activeMessageBoxes      map[string]*big.Int // chat MID -> newest message ID seen while its message box was active
+	activeMessageBoxesEpoch uint64              // bumped whenever a chat stops being tracked
 
 	obsTokenCache line.OBSTokenCache
 
@@ -957,8 +962,9 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 		return false
 	}
 
-	lc.wg.Add(1)
+	lc.wg.Add(2)
 	go lc.pollLoopFrom(ctx, localRev)
+	go lc.pollMessageBoxRemovals(ctx)
 	return true
 }
 

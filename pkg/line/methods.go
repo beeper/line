@@ -679,7 +679,7 @@ func parseChannelTokenExpirationInt64(numericValue int64, now time.Time) time.Ti
 	return expiresAt.Add(-obsTokenBuffer)
 }
 
-func (c *Client) GetMessageBoxes(options MessageBoxesOptions) (*MessageBoxesResponse, error) {
+func (c *Client) GetMessageBoxesContext(ctx context.Context, options MessageBoxesOptions) (*MessageBoxesResponse, error) {
 	reqFields := []thrift.Field{
 		{ID: 3, Type: thrift.TypeBool, Value: options.ActiveOnly},
 		{ID: 4, Type: thrift.TypeI32, Value: int32(options.MessageBoxCountLimit)},
@@ -691,7 +691,7 @@ func (c *Client) GetMessageBoxes(options MessageBoxesOptions) (*MessageBoxesResp
 		reqFields = append([]thrift.Field{{ID: 1, Type: thrift.TypeString, Value: options.MinChatID}}, reqFields...)
 	}
 	reply, err := c.callTalk(
-		c.requestContext(),
+		ctx,
 		"getMessageBoxes",
 		thrift.Field{ID: 2, Type: thrift.TypeStruct, Value: reqFields},
 		thrift.Field{ID: 3, Type: thrift.TypeI32, Value: int32(2)},
@@ -701,7 +701,7 @@ func (c *Client) GetMessageBoxes(options MessageBoxesOptions) (*MessageBoxesResp
 	}
 	st := reply.Struct(0)
 	if st == nil {
-		return &MessageBoxesResponse{}, nil
+		return nil, errors.New("getMessageBoxes returned empty result")
 	}
 	res := &MessageBoxesResponse{HasNext: st.Bool(2)}
 	for _, item := range st.List(1) {
