@@ -151,3 +151,23 @@ func (lc *LineClient) shouldSkipDeletedChat(mid, messageID string) bool {
 	// Retain the cutoff after reopening so backfill cannot restore deleted history.
 	return !ok || newID.Cmp(oldID) <= 0
 }
+
+// saveMessageBoxRemovals applies deletions made on other devices before this
+// session, which LINE reports only as the box's lastRemovedMessageId. LINE's
+// Android client treats a box as removed until a message newer than it arrives.
+func (lc *LineClient) saveMessageBoxRemovals(ctx context.Context, boxes []line.MessageBox) {
+	for _, box := range boxes {
+		if ctx.Err() != nil {
+			return
+		}
+		if box.LastRemovedMessageID == "" || lc.shouldSkipDeletedChat(box.ID, box.LastRemovedMessageID) {
+			continue
+		}
+		log := lc.UserLogin.Log.With().Str("chat_mid", box.ID).Str("cutoff", box.LastRemovedMessageID).Logger()
+		if err := lc.saveChatDeletion(ctx, box.ID, box.LastRemovedMessageID); err != nil {
+			log.Err(err).Msg("Failed to save deletion of chat removed before sync")
+			continue
+		}
+		log.Info().Msg("Chat was removed on another device before sync")
+	}
+}

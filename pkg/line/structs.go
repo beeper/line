@@ -327,6 +327,7 @@ type MessageBox struct {
 	LastSeenMessageID      string            `json:"lastSeenMessageId"`
 	UnreadCount            json.Number       `json:"unreadCount"`
 	LastMessages           []Message         `json:"lastMessages"`
+	LastRemovedMessageID   string            `json:"lastRemovedMessageId"`
 }
 
 type MessageIDWrapper struct {
