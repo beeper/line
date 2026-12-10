@@ -139,6 +139,7 @@ func (lc *LineClient) fetchAllMessageBoxes(ctx context.Context, opts line.Messag
 		if err != nil {
 			return nil, err
 		}
+		lc.saveMessageBoxRemovals(ctx, res.MessageBoxes)
 		boxes = append(boxes, res.MessageBoxes...)
 		if !res.HasNext || len(res.MessageBoxes) == 0 {
 			return boxes, nil
@@ -278,6 +279,15 @@ func (lc *LineClient) syncDMChats(ctx context.Context) {
 }
 
 func (lc *LineClient) syncMessageBoxes(ctx context.Context) ([]line.MessageBox, bool) {
+	boxes, ok := lc.fetchSyncMessageBoxes(ctx)
+	if !ok {
+		return nil, false
+	}
+	lc.processMessageBoxes(ctx, boxes)
+	return boxes, true
+}
+
+func (lc *LineClient) fetchSyncMessageBoxes(ctx context.Context) ([]line.MessageBox, bool) {
 	backfillEnabled := lc.backfillEnabled()
 	opts := line.MessageBoxesOptions{
 		ActiveOnly:                     true,
@@ -291,7 +301,11 @@ func (lc *LineClient) syncMessageBoxes(ctx context.Context) ([]line.MessageBox, 
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch message boxes for DM sync")
 		return nil, false
 	}
+	return messageBoxes, true
+}
 
+func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []line.MessageBox) {
+	backfillEnabled := lc.backfillEnabled()
 	type dmResync struct {
 		mid                string
 		checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
@@ -305,11 +319,13 @@ func (lc *LineClient) syncMessageBoxes(ctx context.Context) ([]line.MessageBox, 
 			continue
 		}
 		var checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
-		if backfillEnabled && box.LastDeliveredMessageID != nil && box.LastDeliveredMessageID.MessageID != "" {
+		if box.LastDeliveredMessageID != nil && box.LastDeliveredMessageID.MessageID != "" {
 			if lc.shouldSkipDeletedChat(mid, box.LastDeliveredMessageID.MessageID) {
 				continue
 			}
-			checkNeedsBackfill = lc.messageBoxNeedsBackfill(*box.LastDeliveredMessageID)
+			if backfillEnabled {
+				checkNeedsBackfill = lc.messageBoxNeedsBackfill(*box.LastDeliveredMessageID)
+			}
 		}
 		if isChatMID(mid) {
 			if checkNeedsBackfill != nil {
@@ -336,7 +352,6 @@ func (lc *LineClient) syncMessageBoxes(ctx context.Context) ([]line.MessageBox, 
 			lc.queueCatchUpReadReceipt(dm.mid, dm.lastSeen)
 		}
 	}
-	return messageBoxes, true
 }
 
 func (lc *LineClient) queueCatchUpReadReceipt(mid, lastSeen string) {
@@ -2123,9 +2138,12 @@ func (lc *LineClient) resyncSkippedOperations(ctx context.Context, reason string
 		lc.queueUnblockedDMRestore(ctx, mid, reason)
 	}
 	if lc.backfillEnabled() {
-		// Queue chat portals and catch-up resyncs before later live ops can advance the backfill anchor.
+		// Fetch boxes first so pre-sync removals are recorded before group portals are created,
+		// then queue group portals before catch-up resyncs.
+		boxes, ok := lc.fetchSyncMessageBoxes(ctx)
 		lc.syncChatsNow(ctx)
-		if boxes, ok := lc.syncMessageBoxes(ctx); ok {
+		if ok {
+			lc.processMessageBoxes(ctx, boxes)
 			lc.wg.Add(1)
 			go func() {
 				defer lc.wg.Done()

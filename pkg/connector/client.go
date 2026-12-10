@@ -936,12 +936,21 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
+	boxes, boxesOK := lc.fetchSyncMessageBoxes(ctx)
 	lc.syncChatsNow(ctx)
 	if lc.backfillEnabled() {
-		lc.syncMessageBoxes(ctx)
+		if boxesOK {
+			lc.processMessageBoxes(ctx, boxes)
+		}
 	} else {
-		lc.wg.Add(2)
-		go lc.syncDMChats(ctx)
+		if boxesOK {
+			lc.wg.Add(1)
+			go func() {
+				defer lc.wg.Done()
+				lc.processMessageBoxes(ctx, boxes)
+			}()
+		}
+		lc.wg.Add(1)
 		go lc.prefetchMessages(ctx)
 	}
 	if ctx.Err() != nil {
