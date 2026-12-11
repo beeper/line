@@ -57,7 +57,7 @@ func (lc *LineClient) HandleMatrixReadReceipt(ctx context.Context, read *bridgev
 
 func (lc *LineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	caps := &event.RoomFeatures{
-		ID:               "dev.highest.matrix.line.capabilities.2026_11_28",
+		ID:               "dev.highest.matrix.line.capabilities.2026_12_11",
 		MaxTextLength:    10000,
 		Reply:            event.CapLevelFullySupported,
 		Reaction:         event.CapLevelPartialSupport,
@@ -90,6 +90,13 @@ func (lc *LineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Port
 					"image/heic":    event.CapLevelFullySupported,
 					"image/heif":    event.CapLevelFullySupported,
 					"image/jxl":     event.CapLevelFullySupported,
+				},
+			},
+			event.CapMsgGIF: {
+				Caption: event.CapLevelRejected,
+				MaxSize: int64(lineMediaSizeLimits[event.MsgImage]),
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"image/gif": event.CapLevelFullySupported,
 				},
 			},
 			event.CapMsgSticker: {
