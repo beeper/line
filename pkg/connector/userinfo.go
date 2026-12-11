@@ -57,7 +57,7 @@ func (lc *LineClient) HandleMatrixReadReceipt(ctx context.Context, read *bridgev
 
 func (lc *LineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
 	caps := &event.RoomFeatures{
-		ID:               "dev.highest.matrix.line.capabilities.2026_12_07",
+		ID:               "dev.highest.matrix.line.capabilities.2026_12_11_v2",
 		MaxTextLength:    10000,
 		Reply:            event.CapLevelFullySupported,
 		Reaction:         event.CapLevelPartialSupport,
@@ -67,7 +67,7 @@ func (lc *LineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Port
 		Delete:           event.CapLevelFullySupported,
 		DeleteMaxAge:     &jsontime.Seconds{Duration: 24 * time.Hour},
 		DeleteChat:       true,
-		LocationMessage:  event.CapLevelPartialSupport,
+		LocationMessage:  event.CapLevelFullySupported,
 		// Pending LINE group invitations surface as Beeper message requests. AcceptWithMessage
 		// is intentionally left unset so that sending a message implicitly accepts the invite
 		// (bridgev2 autoAcceptMessageRequest) — LINE rejects messages to un-joined groups.
@@ -90,6 +90,13 @@ func (lc *LineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Port
 					"image/heic":    event.CapLevelFullySupported,
 					"image/heif":    event.CapLevelFullySupported,
 					"image/jxl":     event.CapLevelFullySupported,
+				},
+			},
+			event.CapMsgGIF: {
+				Caption: event.CapLevelRejected,
+				MaxSize: int64(lineMediaSizeLimits[event.MsgImage]),
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"image/gif": event.CapLevelFullySupported,
 				},
 			},
 			event.CapMsgSticker: {
@@ -252,10 +259,13 @@ func (lc *LineClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) 
 		return info, nil
 	}
 
-	contact := lc.getContact(ctx, string(portal.ID))
+	contact, contactErr := lc.lookupContact(ctx, string(portal.ID))
+	if contactErr != nil {
+		contact = line.Contact{Mid: mid, DisplayName: mid}
+	}
 	dmType := database.RoomTypeDM
 	chatName := contact.EffectiveDisplayName()
-	return &bridgev2.ChatInfo{
+	info := &bridgev2.ChatInfo{
 		Type:        &dmType,
 		Name:        &chatName,
 		Avatar:      lc.avatarFromPicturePath(contact.PicturePath),
@@ -281,7 +291,11 @@ func (lc *LineClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) 
 				},
 			}),
 		},
-	}, nil
+	}
+	if contactErr == nil && contact.HasSettings {
+		lc.setNativeMute(ctx, info, mid, contact.NotificationDisabled())
+	}
+	return info, nil
 }
 
 func (lc *LineClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
+	"slices"
 	"time"
 
 	"maunium.net/go/mautrix/bridgev2"
@@ -28,6 +30,7 @@ func (lc *LineClient) HandleMatrixDeleteChat(ctx context.Context, msg *bridgev2.
 		})
 		return wrapSendError(err)
 	}
+	lc.forgetActiveMessageBox(chatMid, nil)
 	_, boxes, err := callLineResult(lc, ctx, func(client *line.Client) (map[string]line.MessageBox, error) {
 		return client.GetMessageBoxesByIDsContext(ctx, []string{chatMid})
 	})
@@ -72,6 +75,7 @@ func (lc *LineClient) handleChatRemovedElsewhere(ctx context.Context, op line.Op
 		return
 	}
 	cutoff := cutoffID.String()
+	lc.forgetActiveMessageBox(chatMid, nil)
 	if err := lc.saveChatDeletion(ctx, chatMid, cutoff); err != nil {
 		log.Err(err).Msg("Failed to save deletion of chat removed on another device")
 		return
@@ -150,4 +154,202 @@ func (lc *LineClient) shouldSkipDeletedChat(mid, messageID string) bool {
 	newID, ok := new(big.Int).SetString(messageID, 10)
 	// Retain the cutoff after reopening so backfill cannot restore deleted history.
 	return !ok || newID.Cmp(oldID) <= 0
+}
+
+// saveMessageBoxRemovals applies deletions made on other devices before this
+// session, which LINE reports only as the box's lastRemovedMessageId. LINE's
+// Android client treats a box as removed until a message newer than it arrives.
+func (lc *LineClient) saveMessageBoxRemovals(ctx context.Context, boxes []line.MessageBox) {
+	for _, box := range boxes {
+		if ctx.Err() != nil {
+			return
+		}
+		if box.LastRemovedMessageID == "" || lc.shouldSkipDeletedChat(box.ID, box.LastRemovedMessageID) {
+			continue
+		}
+		log := lc.UserLogin.Log.With().Str("chat_mid", box.ID).Str("cutoff", box.LastRemovedMessageID).Logger()
+		if err := lc.saveChatDeletion(ctx, box.ID, box.LastRemovedMessageID); err != nil {
+			log.Err(err).Msg("Failed to save deletion of chat removed before sync")
+			continue
+		}
+		log.Info().Msg("Chat was removed on another device before sync")
+		if messageBoxRemoved(box) {
+			lc.queueExistingPortalDelete(ctx, box.ID)
+		}
+	}
+}
+
+func (lc *LineClient) queueExistingPortalDelete(ctx context.Context, mid string) {
+	portalKey := networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID}
+	if portal, err := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil || portal == nil || portal.MXID == "" {
+		return
+	}
+	lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatDelete{
+		EventMeta: simplevent.EventMeta{
+			Type:      bridgev2.RemoteEventChatDelete,
+			PortalKey: portalKey,
+			Sender:    lc.eventSenderForMID(string(lc.UserLogin.ID)),
+			Timestamp: time.Now(),
+		},
+		OnlyForMe: true,
+	})
+}
+
+// LINE sends sub-devices no operation when a chat is deleted in the native app, so removals are polled.
+var messageBoxDeletePollInterval = 60 * time.Second
+
+func messageIDValue(id string) *big.Int {
+	value, ok := new(big.Int).SetString(id, 10)
+	if !ok || value.Sign() < 0 {
+		return nil
+	}
+	return value
+}
+
+func lastDeliveredMessageID(box line.MessageBox) string {
+	if box.LastDeliveredMessageID == nil {
+		return ""
+	}
+	return box.LastDeliveredMessageID.MessageID
+}
+
+// messageBoxRemoved mirrors LINE's Android client: a box is removed until a message newer than lastRemovedMessageId arrives.
+func messageBoxRemoved(box line.MessageBox) bool {
+	delivered := messageIDValue(lastDeliveredMessageID(box))
+	removed := messageIDValue(box.LastRemovedMessageID)
+	return delivered == nil || delivered.Sign() == 0 || (removed != nil && delivered.Cmp(removed) <= 0)
+}
+
+func (lc *LineClient) activeMessageBoxEpoch() uint64 {
+	lc.activeMessageBoxesMu.Lock()
+	defer lc.activeMessageBoxesMu.Unlock()
+	return lc.activeMessageBoxesEpoch
+}
+
+// noteActiveMessageBox records or advances a tracked chat so a newly active chat is polled and a reconcile racing with a newer message cannot remove it.
+func (lc *LineClient) noteActiveMessageBox(mid, messageID string) {
+	id := messageIDValue(messageID)
+	if id == nil || lc.isUserBlocked(mid) {
+		return
+	}
+	lc.activeMessageBoxesMu.Lock()
+	defer lc.activeMessageBoxesMu.Unlock()
+	if lc.activeMessageBoxes == nil {
+		lc.activeMessageBoxes = make(map[string]*big.Int)
+	}
+	if previous, tracked := lc.activeMessageBoxes[mid]; !tracked || id.Cmp(previous) > 0 {
+		lc.activeMessageBoxes[mid] = id
+	}
+}
+
+// forgetActiveMessageBox stops tracking mid unless a message newer than upTo (if set) was seen meanwhile.
+func (lc *LineClient) forgetActiveMessageBox(mid string, upTo *big.Int) bool {
+	lc.activeMessageBoxesMu.Lock()
+	defer lc.activeMessageBoxesMu.Unlock()
+	current, tracked := lc.activeMessageBoxes[mid]
+	if !tracked || (upTo != nil && current.Cmp(upTo) > 0) {
+		return false
+	}
+	delete(lc.activeMessageBoxes, mid)
+	lc.activeMessageBoxesEpoch++
+	return true
+}
+
+func (lc *LineClient) restoreActiveMessageBox(mid string, lastID *big.Int) {
+	lc.activeMessageBoxesMu.Lock()
+	defer lc.activeMessageBoxesMu.Unlock()
+	if lc.activeMessageBoxes == nil {
+		lc.activeMessageBoxes = make(map[string]*big.Int)
+	}
+	if _, tracked := lc.activeMessageBoxes[mid]; !tracked {
+		lc.activeMessageBoxes[mid] = lastID
+	}
+}
+
+func (lc *LineClient) pollMessageBoxRemovals(ctx context.Context) {
+	defer lc.wg.Done()
+	ticker := time.NewTicker(messageBoxDeletePollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		opts := line.MessageBoxesOptions{ActiveOnly: true, MessageBoxCountLimit: messageBoxPageLimit}
+		if _, err := lc.fetchAllMessageBoxes(ctx, opts); err != nil && ctx.Err() == nil {
+			lc.UserLogin.Log.Debug().Err(err).Msg("Failed to poll message boxes for chat removals")
+		}
+	}
+}
+
+// reconcileMessageBoxes tracks chats from a complete active list and deletes disappeared ones after getMessageBoxesByIds confirms removal.
+func (lc *LineClient) reconcileMessageBoxes(ctx context.Context, boxes []line.MessageBox, epoch uint64) {
+	listed := make(map[string]line.MessageBox, len(boxes))
+	live := make(map[string]*big.Int, len(boxes))
+	for _, box := range boxes {
+		listed[box.ID] = box
+		delivered := lastDeliveredMessageID(box)
+		if !messageBoxRemoved(box) && !lc.isUserBlocked(box.ID) && !lc.shouldSkipDeletedChat(box.ID, delivered) {
+			live[box.ID] = messageIDValue(delivered)
+		}
+	}
+	candidates := make(map[string]*big.Int)
+	lc.activeMessageBoxesMu.Lock()
+	for mid, previous := range lc.activeMessageBoxes {
+		if box, ok := listed[mid]; !ok || (box.LastRemovedMessageID != "" && messageBoxRemoved(box)) {
+			candidates[mid] = previous
+		}
+	}
+	if lc.activeMessageBoxes == nil {
+		lc.activeMessageBoxes = make(map[string]*big.Int)
+	}
+	for mid, delivered := range live {
+		previous, tracked := lc.activeMessageBoxes[mid]
+		if (tracked && delivered.Cmp(previous) > 0) || (!tracked && epoch == lc.activeMessageBoxesEpoch) {
+			lc.activeMessageBoxes[mid] = delivered
+		}
+	}
+	lc.activeMessageBoxesMu.Unlock()
+	confirmed := make(map[string]line.MessageBox, len(candidates))
+	for chunk := range slices.Chunk(slices.Collect(maps.Keys(candidates)), messageBoxPageLimit) {
+		_, res, err := callLineResult(lc, ctx, func(client *line.Client) (map[string]line.MessageBox, error) {
+			return client.GetMessageBoxesByIDsContext(ctx, chunk)
+		})
+		if err != nil {
+			if ctx.Err() == nil {
+				lc.UserLogin.Log.Warn().Err(err).Msg("Failed to confirm chat removals from message box sync")
+			}
+			return
+		}
+		maps.Copy(confirmed, res)
+	}
+	for mid, previous := range candidates {
+		box, ok := confirmed[mid]
+		if !ok || messageIDValue(box.LastRemovedMessageID) == nil || !messageBoxRemoved(box) || lc.isUserBlocked(mid) {
+			upTo := previous
+			if delivered := messageIDValue(lastDeliveredMessageID(box)); delivered != nil && (upTo == nil || delivered.Cmp(upTo) > 0) {
+				upTo = delivered
+			}
+			lc.forgetActiveMessageBox(mid, upTo)
+			continue
+		}
+		cutoff := previous
+		for _, id := range []string{box.LastRemovedMessageID, lastDeliveredMessageID(box)} {
+			if value := messageIDValue(id); value != nil && value.Cmp(cutoff) > 0 {
+				cutoff = value
+			}
+		}
+		if !lc.forgetActiveMessageBox(mid, cutoff) {
+			continue
+		}
+		log := lc.UserLogin.Log.With().Str("chat_mid", mid).Stringer("cutoff", cutoff).Logger()
+		if err := lc.saveChatDeletion(context.WithoutCancel(ctx), mid, cutoff.String()); err != nil {
+			lc.restoreActiveMessageBox(mid, cutoff)
+			log.Err(err).Msg("Failed to save deletion of chat removed on another device")
+			continue
+		}
+		log.Info().Msg("Chat removed on another device (detected via message box sync)")
+		lc.queueExistingPortalDelete(ctx, mid)
+	}
 }

@@ -1,8 +1,6 @@
 package line
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,103 +48,11 @@ func IsTalkException(err error) bool {
 	if err == nil {
 		return false
 	}
+	if _, ok := asTalkExceptionError(err); ok {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return hasResponseErrorCode(msg) && strings.Contains(msg, "talkexception")
-}
-
-type tokenRefreshError struct {
-	code             int
-	loggedOut        bool
-	logout           talkExceptionData
-	invalidSenderKey bool
-	refreshRequired  bool
-	requestNeedLogin bool
-	diagnostic       string
-}
-
-func newTokenRefreshError(code int, response []byte) *tokenRefreshError {
-	err := errors.New(string(response))
-	result := &tokenRefreshError{
-		code: code, loggedOut: IsLoggedOut(err), invalidSenderKey: IsInvalidSenderKey(err),
-		refreshRequired: IsRefreshRequired(err), requestNeedLogin: IsRequestNeedLogin(err),
-	}
-	if !result.loggedOut && !result.invalidSenderKey && !result.refreshRequired && !result.requestNeedLogin {
-		result.diagnostic = refreshResponseDiagnostic(response)
-	}
-	if talk, ok := parseTalkException(err); ok && isLogoutTalkException(talk) {
-		result.logout = talk
-	}
-	return result
-}
-
-func refreshResponseDiagnostic(response []byte) string {
-	kind := func(raw []byte) string {
-		raw = bytes.TrimSpace(raw)
-		if len(raw) == 0 {
-			return "absent"
-		}
-		switch raw[0] {
-		case '{':
-			return "object"
-		case '[':
-			return "array"
-		case '"':
-			return "string"
-		case 't', 'f':
-			return "boolean"
-		case 'n':
-			return "null"
-		default:
-			return "number"
-		}
-	}
-	var root, data map[string]json.RawMessage
-	_ = json.Unmarshal(response, &root)
-	_ = json.Unmarshal(root["data"], &data)
-	parts := []string{"body=" + kind(response)}
-	for _, scope := range []struct {
-		name   string
-		fields map[string]json.RawMessage
-	}{{"root", root}, {"data", data}} {
-		parts = append(parts, fmt.Sprintf("%s.keys=%d", scope.name, len(scope.fields)))
-		for _, key := range []string{"code", "status", "message", "name", "reason", "data", "error", "accessToken", "refreshToken"} {
-			value := kind(scope.fields[key])
-			if key == "code" || key == "status" {
-				var number *int64
-				if json.Unmarshal(scope.fields[key], &number) == nil && number != nil {
-					value += fmt.Sprintf("(%d)", *number)
-				}
-			}
-			parts = append(parts, scope.name+"."+key+"="+value)
-		}
-	}
-	summary := strings.Join(parts, ",")
-	fingerprint := sha256.Sum256([]byte(summary))
-	return fmt.Sprintf("response{%s; shape_sha256=%x}", summary, fingerprint[:8])
-}
-
-func (e *tokenRefreshError) Error() string {
-	message := "refresh response missing access token"
-	if e.code != 0 {
-		message = fmt.Sprintf("refresh rejected: code %d", e.code)
-	}
-	switch {
-	case e.invalidSenderKey:
-		return message + ": invalid sender key"
-	case e.requestNeedLogin:
-		return message + ": REQUEST_NEED_LOGIN"
-	case e.loggedOut:
-		if e.logout.Code != 0 {
-			return fmt.Sprintf("%s: TalkException %d %s", message, e.logout.Code, e.logout.Reason)
-		}
-		return message + ": V3_TOKEN_CLIENT_LOGGED_OUT"
-	case e.refreshRequired:
-		return message + ": access token refresh required"
-	}
-	if e.diagnostic != "" {
-		return message + ": " + e.diagnostic
-	}
-	return message
 }
 
 // IsRefreshRequired returns true when LINE reports that the access token must
@@ -155,9 +61,8 @@ func IsRefreshRequired(err error) bool {
 	if err == nil {
 		return false
 	}
-	var refreshErr *tokenRefreshError
-	if errors.As(err, &refreshErr) && refreshErr.refreshRequired {
-		return true
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 119 || strings.Contains(strings.ToLower(te.Reason), "access token refresh required")
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "\"code\":119") ||
@@ -168,8 +73,8 @@ func IsLoggedOut(err error) bool {
 	if err == nil {
 		return false
 	}
-	var refreshErr *tokenRefreshError
-	if errors.As(err, &refreshErr) && refreshErr.loggedOut {
+	var refreshExc *RefreshExceptionError
+	if errors.As(err, &refreshExc) && refreshExc.ErrorCode == 1000 {
 		return true
 	}
 	_, _, logout := LogoutReason(err)
@@ -180,9 +85,11 @@ func IsLoggedOut(err error) bool {
 }
 
 func LogoutReason(err error) (int, string, bool) {
-	var refreshErr *tokenRefreshError
-	if errors.As(err, &refreshErr) && refreshErr.logout.Code != 0 {
-		return refreshErr.logout.Code, refreshErr.logout.Reason, true
+	if te, ok := asTalkExceptionError(err); ok {
+		data := talkExceptionData{Name: te.Service, Code: te.Code, Reason: te.Reason}
+		if isLogoutTalkException(data) {
+			return te.Code, te.Reason, true
+		}
 	}
 	talk, ok := parseTalkException(err)
 	if !ok || !isLogoutTalkException(talk) {
@@ -203,9 +110,8 @@ func IsInvalidSenderKey(err error) bool {
 	if err == nil {
 		return false
 	}
-	var refreshErr *tokenRefreshError
-	if errors.As(err, &refreshErr) && refreshErr.invalidSenderKey {
-		return true
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 83 && strings.Contains(strings.ToLower(te.Reason), "invalid sender key")
 	}
 	msg := strings.ToLower(err.Error())
 	return hasResponseErrorCode(msg) &&
@@ -218,10 +124,6 @@ func IsRequestNeedLogin(err error) bool {
 	if err == nil {
 		return false
 	}
-	var refreshErr *tokenRefreshError
-	if errors.As(err, &refreshErr) && refreshErr.requestNeedLogin {
-		return true
-	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "request_need_login") ||
 		hasJSONCode(msg, 10004)
@@ -230,6 +132,13 @@ func IsRequestNeedLogin(err error) bool {
 func IsUnauthorizedStatus(err error) bool {
 	if err == nil {
 		return false
+	}
+	if te, ok := asTalkExceptionError(err); ok {
+		switch te.Code {
+		case talkExceptionAuthenticationFailed, talkExceptionNotAvailableSession,
+			talkExceptionNotAuthorizedSession, talkExceptionNotAuthenticated:
+			return true
+		}
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "api error 401") ||
@@ -277,6 +186,9 @@ func IsGroupKeyNotFound(err error) bool {
 	if errors.Is(err, ErrGroupKeyNotFound) {
 		return true
 	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 5
+	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "group key not found: not found") {
 		return true
@@ -295,6 +207,10 @@ func IsNoUsableE2EEGroupKey(err error) bool {
 	}
 	if errors.Is(err, ErrNoUsableE2EEGroupKey) {
 		return true
+	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 98 ||
+			(te.Code == 100 && strings.EqualFold(strings.TrimSpace(te.Reason), "exceed max member"))
 	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "no group key found") ||
@@ -329,11 +245,15 @@ const (
 )
 
 const (
-	talkExceptionDBFailed         = 2
-	talkExceptionExcessiveAccess  = 4
-	talkExceptionSystemError      = 15
-	talkExceptionInternalError    = 20
-	talkExceptionMaintenanceError = 33
+	talkExceptionAuthenticationFailed = 1
+	talkExceptionDBFailed             = 2
+	talkExceptionExcessiveAccess      = 4
+	talkExceptionNotAvailableSession  = 13
+	talkExceptionNotAuthorizedSession = 14
+	talkExceptionSystemError          = 15
+	talkExceptionNotAuthenticated     = 17
+	talkExceptionInternalError        = 20
+	talkExceptionMaintenanceError     = 33
 
 	talkExceptionE2EEUpdateReceiverKey  = 84
 	talkExceptionE2EEInvalidVersion     = 86
@@ -452,6 +372,14 @@ func parseTalkException(err error) (talkExceptionData, bool) {
 	if err == nil {
 		return talkExceptionData{}, false
 	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return talkExceptionData{
+			Name:    te.Service,
+			Message: te.Reason,
+			Code:    te.Code,
+			Reason:  te.Reason,
+		}, true
+	}
 	msg := err.Error()
 	start := strings.IndexByte(msg, '{')
 	if start < 0 {
@@ -477,6 +405,9 @@ func IsGroupKeyNotRegisteredError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 99 && strings.Contains(strings.ToLower(te.Reason), "group key is not registered")
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "\"code\":99,") &&
 		strings.Contains(msg, "group key is not registered")
@@ -488,6 +419,9 @@ func IsGroupKeyNotRegisteredError(err error) bool {
 func IsTalkExceptionNotFound(err error) bool {
 	if err == nil {
 		return false
+	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 5 && strings.EqualFold(strings.TrimSpace(te.Reason), "not found")
 	}
 	msg := strings.ToLower(err.Error())
 	return hasResponseErrorCode(msg) &&
@@ -504,6 +438,9 @@ func IsNotAMemberError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return te.Code == 10 && strings.Contains(strings.ToLower(te.Reason), "not a member")
+	}
 	msg := strings.ToLower(err.Error())
 	return hasResponseErrorCode(msg) &&
 		strings.Contains(msg, "talkexception") &&
@@ -514,6 +451,9 @@ func IsNotAMemberError(err error) bool {
 func IsInvalidPaidReactionType(err error) bool {
 	if err == nil {
 		return false
+	}
+	if te, ok := asTalkExceptionError(err); ok {
+		return strings.Contains(strings.ToLower(te.Reason), "invalid paidreactiontype in reactiontype")
 	}
 	msg := strings.ToLower(err.Error())
 	return hasResponseErrorCode(msg) &&
@@ -554,23 +494,4 @@ func isNoUsableE2EEGroupKeyTalkException(message string, data talkExceptionData)
 	return (data.Code == 5 && strings.EqualFold(data.Reason, "not found")) ||
 		(data.Code == 98 && strings.Contains(strings.ToLower(data.Reason), "member settings off")) ||
 		(data.Code == 100 && strings.EqualFold(strings.TrimSpace(data.Reason), "exceed max member"))
-}
-
-func parseTalkExceptionData(raw json.RawMessage) talkExceptionData {
-	var data talkExceptionData
-	_ = json.Unmarshal(raw, &data)
-	return data
-}
-
-func parseE2EEGroupKeyError(method, message string, rawData json.RawMessage) error {
-	talk := parseTalkExceptionData(rawData)
-	if isNoUsableE2EEGroupKeyTalkException(message, talk) {
-		if talk.Code == 5 {
-			return fmt.Errorf("%w: %s", ErrGroupKeyNotFound, talk.Reason)
-		} else if talk.Code == 98 {
-			return fmt.Errorf("%w: %w", ErrNoUsableE2EEGroupKey, ErrMemberSettingsOff)
-		}
-		return fmt.Errorf("%w: %s", ErrNoUsableE2EEGroupKey, talk.Reason)
-	}
-	return fmt.Errorf("%s failed: %s", method, message)
 }

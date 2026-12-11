@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -86,6 +87,10 @@ type LineClient struct {
 	deletedChatsMu sync.Mutex
 	deletedChats   map[string]string
 
+	activeMessageBoxesMu    sync.Mutex
+	activeMessageBoxes      map[string]*big.Int // chat MID -> newest message ID seen while its message box was active
+	activeMessageBoxesEpoch uint64              // bumped whenever a chat stops being tracked
+
 	obsTokenCache line.OBSTokenCache
 
 	tokenMu              sync.RWMutex
@@ -110,6 +115,7 @@ type LineClient struct {
 	forcedLogoutSent       bool
 
 	contactRefreshMu   sync.Mutex
+	remoteProfileMu    sync.Mutex
 	prefetchMessagesMu sync.Mutex
 
 	// cacheMu protects peerKeys, blockedUsers, contactCache, mediaFlowCache,
@@ -841,6 +847,10 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
+	lc.syncRemoteProfile(ctx)
+	if ctx.Err() != nil {
+		return false
+	}
 
 	mgr, err := e2ee.NewManager()
 	if err != nil {
@@ -853,22 +863,6 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 		return false
 	} else {
 		lc.E2EE = mgr
-		// Storage key is optional for runtime decrypt/encrypt; try it for file support
-		client := lc.newClient()
-		ei3, err := client.GetEncryptedIdentityV3()
-		if err != nil {
-			lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch EncryptedIdentityV3")
-		} else {
-			if err := mgr.InitStorage(ei3.WrappedNonce, ei3.KDFParameter1, ei3.KDFParameter2); err != nil {
-				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to init storage key")
-			} else if data, err := mgr.LoadSecureDataFromFile(string(lc.UserLogin.ID)); err == nil {
-				if err := mgr.LoadMyKeyFromSecureData(data); err != nil {
-					lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to load E2EE key from secure data")
-				}
-			}
-		}
-		// DB metadata reflects the latest login, even if writing the secure file failed.
-		// Load it last so an older file cannot replace the freshly verified key.
 		if meta, ok := lc.UserLogin.Metadata.(*UserLoginMetadata); ok && len(meta.ExportedKeyMap) > 0 {
 			if err := mgr.LoadMyKeyFromExportedMap(meta.ExportedKeyMap); err != nil {
 				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to load E2EE key from DB metadata")
@@ -947,20 +941,34 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	lc.syncChatsNow(ctx)
+	boxes, boxesOK := lc.fetchSyncMessageBoxes(ctx)
+	var activeBoxes map[string]line.MessageBox
+	if boxesOK {
+		activeBoxes = messageBoxMap(boxes)
+	}
+	lc.syncChatsNow(ctx, activeBoxes)
 	if lc.backfillEnabled() {
-		lc.syncMessageBoxes(ctx)
+		if boxesOK {
+			lc.processMessageBoxes(ctx, boxes)
+		}
 	} else {
-		lc.wg.Add(2)
-		go lc.syncDMChats(ctx)
+		if boxesOK {
+			lc.wg.Add(1)
+			go func() {
+				defer lc.wg.Done()
+				lc.processMessageBoxes(ctx, boxes)
+			}()
+		}
+		lc.wg.Add(1)
 		go lc.prefetchMessages(ctx)
 	}
 	if ctx.Err() != nil {
 		return false
 	}
 
-	lc.wg.Add(1)
+	lc.wg.Add(2)
 	go lc.pollLoopFrom(ctx, localRev)
+	go lc.pollMessageBoxRemovals(ctx)
 	return true
 }
 
@@ -1147,11 +1155,6 @@ func (lc *LineClient) tryLogin(ctx context.Context) error {
 	if mgr != nil {
 		lc.missingE2EEKeyMarked = false
 	}
-	if mgr != nil {
-		if err := mgr.SaveSecureDataToFile(loginSecureDataID(&staged, string(lc.UserLogin.ID)), map[string]any{"exportedKeyMap": exported}); err != nil {
-			lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to save E2EE secure data after re-login")
-		}
-	}
 
 	lc.UserLogin.Bridge.Log.Info().Msg("Login successful!")
 	return nil
@@ -1206,9 +1209,6 @@ func (lc *LineClient) refreshLoginE2EEKeys(res *line.LoginResult, meta *UserLogi
 		return errLineClientSuperseded
 	}
 	lc.applyRefreshedLoginE2EEKeys(meta, res, exported)
-	if err := mgr.SaveSecureDataToFile(loginSecureDataID(meta, string(lc.UserLogin.ID)), map[string]any{"exportedKeyMap": exported}); err != nil {
-		return fmt.Errorf("save E2EE secure data after re-login: %w", err)
-	}
 	lc.UserLogin.Bridge.Log.Info().Int("keys", len(exported)).Msg("Refreshed E2EE keys after re-login")
 	return nil
 }

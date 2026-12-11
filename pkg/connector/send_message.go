@@ -729,8 +729,9 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			return nil, wrapConvertError(fmt.Errorf("invalid location: %w", err))
 		}
 		contentType = int(ContentLocation)
-		title := strings.TrimSpace(msg.Content.Body)
-		if title == "" {
+		title, _, _ := strings.Cut(strings.TrimSpace(msg.Content.Body), "\n")
+		title = strings.TrimSpace(title)
+		if title == "" || strings.Contains(title, "geo:") || strings.HasPrefix(title, "http") {
 			title = "Location"
 		}
 		location = &line.MessageLocation{Title: title, Latitude: lat, Longitude: long}
@@ -1023,6 +1024,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 	if err != nil {
 		return nil, wrapSendError(err)
 	}
+	lc.noteActiveMessageBox(portalMid, sentMsg.ID)
 
 	// For plain media: upload media to r/talk/m/{serverMessageId} after sending
 	if plainText && plainMediaData != nil && sentMsg.ID != "" {
