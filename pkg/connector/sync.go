@@ -39,7 +39,6 @@ const (
 	unblockBackfillPortalPollInterval         = 500 * time.Millisecond
 	unblockBackfillFrameworkGrace             = 10 * time.Second
 	unblockBackfillFrameworkCompletionTimeout = 2 * time.Minute
-	groupPortalCreateWait                     = 30 * time.Second
 	beeperExcludeFromTimelineKey              = "com.beeper.exclude_from_timeline"
 	maxReconnectDelay                         = 5 * time.Minute
 	opRevisionSaveInterval                    = 30 * time.Second
@@ -116,6 +115,7 @@ var (
 		return client.ListenSSE(ctx, localRev, handler)
 	}
 	sseReconnectDelay        = 3 * time.Second
+	groupPortalCreateWait    = 30 * time.Second
 	runSilentUnblockBackfill = func(ctx context.Context, lc *LineClient, mid string) {
 		lc.silentBackfillRecentMessages(ctx, mid, startupBackfillMessageLimit)
 	}
@@ -325,14 +325,13 @@ func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []li
 		if lc.isUserBlocked(mid) {
 			continue
 		}
+		deliveredID := lastDeliveredMessageID(box)
+		if (box.LastRemovedMessageID != "" && messageBoxRemoved(box)) || lc.shouldSkipDeletedChat(mid, deliveredID) {
+			continue
+		}
 		var checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
-		if box.LastDeliveredMessageID != nil && box.LastDeliveredMessageID.MessageID != "" {
-			if lc.shouldSkipDeletedChat(mid, box.LastDeliveredMessageID.MessageID) {
-				continue
-			}
-			if backfillEnabled {
-				checkNeedsBackfill = lc.messageBoxNeedsBackfill(*box.LastDeliveredMessageID)
-			}
+		if deliveredID != "" && backfillEnabled {
+			checkNeedsBackfill = lc.messageBoxNeedsBackfill(*box.LastDeliveredMessageID)
 		}
 		if isChatMID(mid) {
 			if checkNeedsBackfill != nil {
@@ -1051,7 +1050,7 @@ func (lc *LineClient) prefetchMessageBoxes(ctx context.Context, messageBoxes []l
 	// a hidden resync so a truncated recent-message window cannot leave a room
 	// at an old membership or name.
 	if backfilledSystemEvents.Load() && ctx.Err() == nil {
-		lc.syncChatsNow(ctx)
+		lc.syncChatsNow(ctx, messageBoxMap(messageBoxes))
 	}
 }
 
@@ -1153,12 +1152,22 @@ func (lc *LineClient) backfillRecentMessages(ctx context.Context, chatMID string
 	return systemEvents > 0, queuedMessages
 }
 
-func (lc *LineClient) syncChats(ctx context.Context) {
-	defer lc.wg.Done()
-	lc.syncChatsNow(ctx)
+func messageBoxMap(boxes []line.MessageBox) map[string]line.MessageBox {
+	byID := make(map[string]line.MessageBox, len(boxes))
+	for _, box := range boxes {
+		if box.ID != "" {
+			byID[box.ID] = box
+		}
+	}
+	return byID
 }
 
-func (lc *LineClient) syncChatsNow(ctx context.Context) {
+func (lc *LineClient) syncChats(ctx context.Context) {
+	defer lc.wg.Done()
+	lc.syncChatsNow(ctx, nil)
+}
+
+func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]line.MessageBox) {
 	client, midsResp, err := callLineResult(lc, ctx, func(client *line.Client) (*line.GetAllChatMidsResponse, error) {
 		return client.GetAllChatMids(true, true)
 	})
@@ -1205,25 +1214,62 @@ func (lc *LineClient) syncChatsNow(ctx context.Context) {
 			lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch contacts for batch of chats")
 		}
 
+		existingPortals := make(map[string]*bridgev2.Portal, len(chatsResp.Chats))
+		checkBoxMIDs := make([]string, 0, len(chatsResp.Chats))
+		checkBoxSet := make(map[string]struct{}, len(chatsResp.Chats))
 		for _, chat := range chatsResp.Chats {
 			portalKey := networkid.PortalKey{ID: makePortalID(chat.ChatMid), Receiver: lc.UserLogin.ID}
-
 			existingPortal, err := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, portalKey)
 			if err != nil {
 				lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", chat.ChatMid).Msg("Failed to find existing group portal before sync")
 			}
-			if (existingPortal == nil || existingPortal.MXID == "") && lc.shouldSkipDeletedChat(chat.ChatMid, "") {
-				var boxes map[string]line.MessageBox
-				client, boxes, err = callLineResultUsing(lc, ctx, client, func(client *line.Client) (map[string]line.MessageBox, error) {
-					return client.GetMessageBoxesByIDsContext(ctx, []string{chat.ChatMid})
-				})
-				if err != nil {
-					lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", chat.ChatMid).Msg("Failed to fetch deleted group's latest message ID")
-					continue
-				}
-				latest := boxes[chat.ChatMid].LastDeliveredMessageID
-				if latest == nil || lc.shouldSkipDeletedChat(chat.ChatMid, latest.MessageID) {
-					continue
+			existingPortals[chat.ChatMid] = existingPortal
+			if existingPortal != nil && existingPortal.MXID != "" {
+				continue
+			}
+			_, isMemberChat := memberChatMids[chat.ChatMid]
+			knownDeleted := lc.shouldSkipDeletedChat(chat.ChatMid, "")
+			if !isMemberChat && !knownDeleted {
+				continue
+			}
+			_, inActiveBoxes := activeBoxes[chat.ChatMid]
+			if activeBoxes == nil || !inActiveBoxes || knownDeleted {
+				checkBoxMIDs = append(checkBoxMIDs, chat.ChatMid)
+				checkBoxSet[chat.ChatMid] = struct{}{}
+			}
+		}
+
+		var checkedBoxes map[string]line.MessageBox
+		var checkedBoxesErr error
+		if len(checkBoxMIDs) > 0 {
+			client, checkedBoxes, checkedBoxesErr = callLineResultUsing(lc, ctx, client, func(client *line.Client) (map[string]line.MessageBox, error) {
+				return client.GetMessageBoxesByIDsContext(ctx, checkBoxMIDs)
+			})
+			if checkedBoxesErr != nil {
+				lc.UserLogin.Bridge.Log.Warn().Err(checkedBoxesErr).Int("count", len(checkBoxMIDs)).Msg("Failed to fetch group message boxes before sync")
+			} else if len(checkedBoxes) > 0 {
+				lc.saveMessageBoxRemovals(ctx, slices.Collect(maps.Values(checkedBoxes)))
+			}
+		}
+
+		for _, chat := range chatsResp.Chats {
+			portalKey := networkid.PortalKey{ID: makePortalID(chat.ChatMid), Receiver: lc.UserLogin.ID}
+			existingPortal := existingPortals[chat.ChatMid]
+			if existingPortal == nil || existingPortal.MXID == "" {
+				if _, wasChecked := checkBoxSet[chat.ChatMid]; wasChecked {
+					if checkedBoxesErr != nil {
+						if lc.shouldSkipDeletedChat(chat.ChatMid, "") {
+							continue
+						}
+					} else {
+						box, hasBox := checkedBoxes[chat.ChatMid]
+						if hasBox && box.LastRemovedMessageID != "" && messageBoxRemoved(box) {
+							continue
+						}
+						if lc.shouldSkipDeletedChat(chat.ChatMid, "") && (!hasBox || box.LastDeliveredMessageID == nil || lc.shouldSkipDeletedChat(chat.ChatMid, box.LastDeliveredMessageID.MessageID)) {
+							continue
+						}
+					}
 				}
 			}
 
@@ -2148,7 +2194,11 @@ func (lc *LineClient) resyncSkippedOperations(ctx context.Context, reason string
 		// Fetch boxes first so pre-sync removals are recorded before group portals are created,
 		// then queue group portals before catch-up resyncs.
 		boxes, ok := lc.fetchSyncMessageBoxes(ctx)
-		lc.syncChatsNow(ctx)
+		var activeBoxes map[string]line.MessageBox
+		if ok {
+			activeBoxes = messageBoxMap(boxes)
+		}
+		lc.syncChatsNow(ctx, activeBoxes)
 		if ok {
 			lc.processMessageBoxes(ctx, boxes)
 			lc.wg.Add(1)

@@ -226,12 +226,18 @@ func (lc *LineClient) activeMessageBoxEpoch() uint64 {
 	return lc.activeMessageBoxesEpoch
 }
 
-// noteActiveMessageBox advances a tracked chat so a reconcile racing with a newer message cannot remove it.
+// noteActiveMessageBox records or advances a tracked chat so a newly active chat is polled and a reconcile racing with a newer message cannot remove it.
 func (lc *LineClient) noteActiveMessageBox(mid, messageID string) {
 	id := messageIDValue(messageID)
+	if id == nil || lc.isUserBlocked(mid) {
+		return
+	}
 	lc.activeMessageBoxesMu.Lock()
 	defer lc.activeMessageBoxesMu.Unlock()
-	if previous, tracked := lc.activeMessageBoxes[mid]; tracked && id != nil && id.Cmp(previous) > 0 {
+	if lc.activeMessageBoxes == nil {
+		lc.activeMessageBoxes = make(map[string]*big.Int)
+	}
+	if previous, tracked := lc.activeMessageBoxes[mid]; !tracked || id.Cmp(previous) > 0 {
 		lc.activeMessageBoxes[mid] = id
 	}
 }
