@@ -377,6 +377,38 @@ func (lc *LineClient) queueDMChatResync(ctx context.Context, mid string, createP
 	dmType := database.RoomTypeDM
 	chatName := contact.EffectiveDisplayName()
 	portalKey := networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID}
+	dmInfo := &bridgev2.ChatInfo{
+		Type:        &dmType,
+		Name:        &chatName,
+		Avatar:      lc.avatarFromPicturePath(contact.PicturePath),
+		CanBackfill: canBackfill,
+		Members: &bridgev2.ChatMemberList{
+			IsFull:                     true,
+			ExcludeChangesFromTimeline: true,
+			MemberMap: chatMemberMapFromList([]bridgev2.ChatMember{
+				{
+					EventSender: bridgev2.EventSender{
+						IsFromMe: true,
+						Sender:   networkid.UserID(lc.UserLogin.ID),
+					},
+					Membership: event.MembershipJoin,
+					PowerLevel: ptr.Ptr(100),
+				},
+				{
+					EventSender: bridgev2.EventSender{
+						Sender: makeUserID(mid),
+					},
+					UserInfo:   lc.cachedUserInfo(mid),
+					Membership: event.MembershipJoin,
+					PowerLevel: ptr.Ptr(0),
+				},
+			}),
+		},
+		ExcludeChangesFromTimeline: true,
+	}
+	if contact.HasSettings {
+		lc.setNativeMute(ctx, dmInfo, mid, contact.NotificationDisabled())
+	}
 	lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
@@ -384,35 +416,7 @@ func (lc *LineClient) queueDMChatResync(ctx context.Context, mid string, createP
 			Timestamp:    time.Now(),
 			CreatePortal: createPortal,
 		},
-		ChatInfo: &bridgev2.ChatInfo{
-			Type:        &dmType,
-			Name:        &chatName,
-			Avatar:      lc.avatarFromPicturePath(contact.PicturePath),
-			CanBackfill: canBackfill,
-			Members: &bridgev2.ChatMemberList{
-				IsFull:                     true,
-				ExcludeChangesFromTimeline: true,
-				MemberMap: chatMemberMapFromList([]bridgev2.ChatMember{
-					{
-						EventSender: bridgev2.EventSender{
-							IsFromMe: true,
-							Sender:   networkid.UserID(lc.UserLogin.ID),
-						},
-						Membership: event.MembershipJoin,
-						PowerLevel: ptr.Ptr(100),
-					},
-					{
-						EventSender: bridgev2.EventSender{
-							Sender: makeUserID(mid),
-						},
-						UserInfo:   lc.cachedUserInfo(mid),
-						Membership: event.MembershipJoin,
-						PowerLevel: ptr.Ptr(0),
-					},
-				}),
-			},
-			ExcludeChangesFromTimeline: true,
-		},
+		ChatInfo:               dmInfo,
 		CheckNeedsBackfillFunc: checkNeedsBackfill,
 	})
 }
