@@ -212,6 +212,14 @@ type Contact struct {
 	DisplayNameOverridden string `json:"displayNameOverridden"`
 	StatusMessage         string `json:"statusMessage"`
 	PicturePath           string `json:"picturePath"`
+	Settings              int64  `json:"settings"`
+	HasSettings           bool   `json:"-"`
+}
+
+const ContactSettingNotificationDisabled = 1
+
+func (c Contact) NotificationDisabled() bool {
+	return c.Settings&ContactSettingNotificationDisabled != 0
 }
 
 // EffectiveDisplayName returns the custom name if set, otherwise the original display name.
