@@ -368,7 +368,7 @@ func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Mes
 	// For group messages, chunks are [first, body, tag, senderKeyID, groupKeyID].
 	// We only need the sender's public key to create the decryption channel.
 	if ToType(msg.ToType) == ToRoom || ToType(msg.ToType) == ToGroup {
-		if lc.E2EE.IsMyKey(senderKeyID) {
+		if (msg.From == "" || lc.isOwnMid(msg.From)) && lc.E2EE.IsMyKey(senderKeyID) {
 			return
 		}
 		if lc.E2EE.HasMemberPublicKey(msg.From, senderKeyID) {

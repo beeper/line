@@ -1274,6 +1274,10 @@ func (lc *LineClient) midOrFallback() string {
 	return string(lc.UserLogin.ID)
 }
 
+func (lc *LineClient) isOwnMid(mid string) bool {
+	return mid == lc.Mid || mid == string(lc.UserLogin.ID)
+}
+
 func makeUserID(userID string) networkid.UserID { return networkid.UserID(userID) }
 
 func makePortalID(userID string) networkid.PortalID { return networkid.PortalID(userID) }

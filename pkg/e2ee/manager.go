@@ -617,7 +617,7 @@ func (m *Manager) UnwrapGroupSharedKey(chatMid string, sharedKey *line.E2EEGroup
 	}
 
 	creatorRawKeyID := sharedKey.CreatorKeyID
-	creatorPubKeyB64, ok := m.groupMemberPublicLocked(sharedKey.Creator, creatorRawKeyID)
+	creatorPubKeyB64, ok := m.groupMemberPublicLocked(sharedKey.Creator, creatorRawKeyID, false)
 	if !ok {
 		return 0, fmt.Errorf("missing creator public key for %d", creatorRawKeyID)
 	}
@@ -776,8 +776,8 @@ func (m *Manager) WrapGroupKeyForMember(memberPubKeyB64 string, keyID int) (stri
 	return encryptedKey, nil
 }
 
-func (m *Manager) DecryptGroupMessage(msg *line.Message, chatMid string) (string, int, error) {
-	pt, groupKeyID, err := m.decryptGroupMessage(msg, chatMid)
+func (m *Manager) DecryptGroupMessage(msg *line.Message, chatMid string, fromMe bool) (string, int, error) {
+	pt, groupKeyID, err := m.decryptGroupMessage(msg, chatMid, fromMe)
 	if err == nil {
 		if senderKeyID, errDecode := DecodeKeyID(msg.Chunks[len(msg.Chunks)-2]); errDecode == nil {
 			m.mu.Lock()
@@ -826,7 +826,7 @@ func (m *Manager) GroupDecryptHistory(msg *line.Message, chatMid string) (hist G
 	return
 }
 
-func (m *Manager) decryptGroupMessage(msg *line.Message, chatMid string) (string, int, error) {
+func (m *Manager) decryptGroupMessage(msg *line.Message, chatMid string, fromMe bool) (string, int, error) {
 	// Group chunks: [..., groupKeyID(4), ???]
 	// JS: vF365(t, n, r); n=myKeyID, r=groupKeyID.
 	// chunks = [first, body, tag, senderKeyID, groupKeyID]
@@ -868,7 +868,7 @@ func (m *Manager) decryptGroupMessage(msg *line.Message, chatMid string) (string
 	if err != nil {
 		return "", groupKeyID, err
 	}
-	chanID, err := m.ensureGroupChannelLocked(chatMid, groupKeyID, unwrappedKeyID, msg.From, senderKeyID)
+	chanID, err := m.ensureGroupChannelLocked(chatMid, groupKeyID, unwrappedKeyID, msg.From, senderKeyID, fromMe)
 	if err != nil {
 		return "", groupKeyID, err
 	}
@@ -902,7 +902,7 @@ func (m *Manager) decryptGroupMessage(msg *line.Message, chatMid string) (string
 }
 
 // Callers keep m.mu held while using the channel so an eviction cannot destroy it.
-func (m *Manager) ensureGroupChannelLocked(chatMid string, groupKeyID, unwrappedKeyID int, senderMid string, senderKeyID int) (int, error) {
+func (m *Manager) ensureGroupChannelLocked(chatMid string, groupKeyID, unwrappedKeyID int, senderMid string, senderKeyID int, fromMe bool) (int, error) {
 	if err := m.errLocked(); err != nil {
 		return 0, err
 	}
@@ -917,7 +917,7 @@ func (m *Manager) ensureGroupChannelLocked(chatMid string, groupKeyID, unwrapped
 		return id, nil
 	}
 
-	senderPubB64, ok := m.groupMemberPublicLocked(senderMid, senderKeyID)
+	senderPubB64, ok := m.groupMemberPublicLocked(senderMid, senderKeyID, fromMe)
 	if !ok {
 		return 0, fmt.Errorf("missing public key for sender %d", senderKeyID)
 	}
@@ -962,7 +962,7 @@ func (m *Manager) EncryptGroupMessageRaw(chatMid, fromMid string, contentType in
 	}
 	m.touchGroupKeyLocked(groupKeyRef{chatMid, groupKeyID})
 
-	chanID, err := m.ensureGroupChannelLocked(chatMid, groupKeyID, unwrappedKeyID, fromMid, myKeyID)
+	chanID, err := m.ensureGroupChannelLocked(chatMid, groupKeyID, unwrappedKeyID, fromMid, myKeyID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1046,11 +1046,11 @@ func (m *Manager) HasMemberPublicKey(mid string, rawKeyID int) bool {
 	return ok
 }
 
-func (m *Manager) groupMemberPublicLocked(mid string, rawKeyID int) (string, bool) {
+func (m *Manager) groupMemberPublicLocked(mid string, rawKeyID int, fromMe bool) (string, bool) {
 	if pub, ok := m.memberPublic[peerKeyRef{mid, rawKeyID}]; ok {
 		return pub, true
 	}
-	if _, own := m.keyByRawID[rawKeyID]; own {
+	if _, own := m.keyByRawID[rawKeyID]; mid == "" || (fromMe && own) {
 		pub, ok := m.peerPublic[rawKeyID]
 		return pub, ok
 	}
@@ -1083,7 +1083,9 @@ func (m *Manager) RegisterPeerPublicKey(mid string, rawKeyID int, pubB64 string)
 		return
 	}
 	defer m.mu.Unlock()
-	m.peerPublic[rawKeyID] = normalized
+	if _, own := m.keyByRawID[rawKeyID]; mid == "" || !own {
+		m.peerPublic[rawKeyID] = normalized
+	}
 	if mid != "" {
 		m.memberPublic[peerKeyRef{mid, rawKeyID}] = normalized
 	}

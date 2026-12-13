@@ -52,7 +52,7 @@ func TestV1WireHeaderUsesV1DecryptWithoutMetadata(t *testing.T) {
 	}
 
 	m.groupKeys["c-test"] = map[int]int{myRaw: myKey}
-	got, groupKey, err := m.DecryptGroupMessage(msg, "c-test")
+	got, groupKey, err := m.DecryptGroupMessage(msg, "c-test", true)
 	if err != nil || got != plaintext || groupKey != myRaw {
 		t.Fatalf("group V1 decrypt = (%q, %d, %v)", got, groupKey, err)
 	}
@@ -85,7 +85,7 @@ func TestV1WireHeaderUsesV1DecryptWithoutMetadata(t *testing.T) {
 		if _, err := m.DecryptMessageV2(&invalid, false); err == nil {
 			t.Fatal("invalid header was accepted")
 		}
-		if _, _, err := m.DecryptGroupMessage(&invalid, "c-test"); err == nil {
+		if _, _, err := m.DecryptGroupMessage(&invalid, "c-test", false); err == nil {
 			t.Fatal("invalid group header was accepted")
 		}
 	}
