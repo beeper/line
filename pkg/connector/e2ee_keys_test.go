@@ -222,3 +222,116 @@ func TestRegisterGroupKeyAllowsPlaintextFallbackWithoutE2EE(t *testing.T) {
 		t.Fatalf("error = %v, want ErrNoUsableE2EEGroupKey", err)
 	}
 }
+
+func TestEnsurePeerKeyByIDDoesNotOverwriteActivePeerKey(t *testing.T) {
+	oldNegotiate := negotiateE2EEPublicKeyWithClient
+	oldGetKey := getE2EEPublicKeyWithClient
+	t.Cleanup(func() {
+		negotiateE2EEPublicKeyWithClient = oldNegotiate
+		getE2EEPublicKeyWithClient = oldGetKey
+	})
+
+	var negotiateCalls int
+	negotiateE2EEPublicKeyWithClient = func(*line.Client, string) (*line.E2EEPublicKey, error) {
+		negotiateCalls++
+		return &line.E2EEPublicKey{
+			KeyID:     json.Number("200"),
+			PublicKey: "current-peer-key",
+		}, nil
+	}
+
+	var getKeyCalls int
+	getE2EEPublicKeyWithClient = func(*line.Client, string, int, int) (*line.E2EEPublicKey, error) {
+		getKeyCalls++
+		return &line.E2EEPublicKey{
+			KeyID:     json.Number("100"),
+			PublicKey: "historical-peer-key",
+		}, nil
+	}
+
+	lc := newPeerKeyTestClient()
+
+	keyID, pub, err := lc.ensurePeerKey(context.Background(), "peer-mid")
+	if err != nil {
+		t.Fatalf("ensurePeerKey returned error: %v", err)
+	}
+	if keyID != 200 || pub != "current-peer-key" {
+		t.Fatalf("ensurePeerKey returned (%d, %q), want (200, %q)", keyID, pub, "current-peer-key")
+	}
+
+	histID, histPub, err := lc.ensurePeerKeyByID(context.Background(), "peer-mid", 100)
+	if err != nil {
+		t.Fatalf("ensurePeerKeyByID returned error: %v", err)
+	}
+	if histID != 100 || histPub != "historical-peer-key" {
+		t.Fatalf("ensurePeerKeyByID returned (%d, %q), want (100, %q)", histID, histPub, "historical-peer-key")
+	}
+
+	// Second lookup of the same historical key ID must reuse peerKeysByID cache.
+	histID2, histPub2, err := lc.ensurePeerKeyByID(context.Background(), "peer-mid", 100)
+	if err != nil {
+		t.Fatalf("second ensurePeerKeyByID returned error: %v", err)
+	}
+	if histID2 != 100 || histPub2 != "historical-peer-key" {
+		t.Fatalf("second ensurePeerKeyByID returned (%d, %q), want (100, %q)", histID2, histPub2, "historical-peer-key")
+	}
+	if getKeyCalls != 1 {
+		t.Fatalf("getE2EEPublicKey calls = %d, want 1", getKeyCalls)
+	}
+
+	// Active sending key must remain the negotiated key, not the historical one.
+	keyID, pub, err = lc.ensurePeerKey(context.Background(), "peer-mid")
+	if err != nil {
+		t.Fatalf("second ensurePeerKey returned error: %v", err)
+	}
+	if keyID != 200 || pub != "current-peer-key" {
+		t.Fatalf("ensurePeerKey after ensurePeerKeyByID returned (%d, %q), want (200, %q)", keyID, pub, "current-peer-key")
+	}
+	if negotiateCalls != 1 {
+		t.Fatalf("negotiate calls = %d, want 1", negotiateCalls)
+	}
+}
+
+func TestEnsurePeerKeyByIDBeforeEnsurePeerKeyDoesNotShadowNegotiation(t *testing.T) {
+	oldNegotiate := negotiateE2EEPublicKeyWithClient
+	oldGetKey := getE2EEPublicKeyWithClient
+	t.Cleanup(func() {
+		negotiateE2EEPublicKeyWithClient = oldNegotiate
+		getE2EEPublicKeyWithClient = oldGetKey
+	})
+
+	var negotiateCalls int
+	negotiateE2EEPublicKeyWithClient = func(*line.Client, string) (*line.E2EEPublicKey, error) {
+		negotiateCalls++
+		return &line.E2EEPublicKey{
+			KeyID:     json.Number("200"),
+			PublicKey: "current-peer-key",
+		}, nil
+	}
+
+	getE2EEPublicKeyWithClient = func(*line.Client, string, int, int) (*line.E2EEPublicKey, error) {
+		return &line.E2EEPublicKey{
+			KeyID:     json.Number("100"),
+			PublicKey: "historical-peer-key",
+		}, nil
+	}
+
+	lc := newPeerKeyTestClient()
+
+	// Simulate startup backfill decrypting an old message before any outgoing send.
+	if _, _, err := lc.ensurePeerKeyByID(context.Background(), "peer-mid", 100); err != nil {
+		t.Fatalf("ensurePeerKeyByID returned error: %v", err)
+	}
+
+	// Sending a new 1:1 message must still negotiate the peer's active key.
+	keyID, pub, err := lc.ensurePeerKey(context.Background(), "peer-mid")
+	if err != nil {
+		t.Fatalf("ensurePeerKey returned error: %v", err)
+	}
+	if keyID != 200 || pub != "current-peer-key" {
+		t.Fatalf("ensurePeerKey returned (%d, %q), want (200, %q)", keyID, pub, "current-peer-key")
+	}
+	if negotiateCalls != 1 {
+		t.Fatalf("negotiate calls = %d, want 1", negotiateCalls)
+	}
+}

@@ -78,6 +78,7 @@ type LineClient struct {
 	E2EE         *e2ee.Manager
 	noE2EE       atomic.Bool
 	peerKeys     map[string]peerKeyInfo
+	peerKeysByID map[peerKeyIDKey]string
 
 	reqSeqMu    sync.Mutex
 	sentReqSeqs map[int]time.Time
@@ -112,7 +113,7 @@ type LineClient struct {
 	contactRefreshMu   sync.Mutex
 	prefetchMessagesMu sync.Mutex
 
-	// cacheMu protects peerKeys, blockedUsers, contactCache, mediaFlowCache,
+	// cacheMu protects peerKeys, peerKeysByID, blockedUsers, contactCache, mediaFlowCache,
 	// noE2EEGroups, groupMemberCache, generatedGroupNameCache, knownMemberChatMIDs, and ownReadTargets.
 	// Hold it only around map accesses; never across network calls.
 	cacheMu                 sync.Mutex
@@ -152,6 +153,11 @@ type peerKeyInfo struct {
 	pub       string
 	noE2EE    bool      // true if peer has Letter Sealing off
 	checkedAt time.Time // when noE2EE was last verified
+}
+
+type peerKeyIDKey struct {
+	mid   string
+	keyID int
 }
 
 const contactCacheTTL = 1 * time.Hour
@@ -718,6 +724,9 @@ func (lc *LineClient) Connect(ctx context.Context) {
 	lc.cacheMu.Lock()
 	if lc.peerKeys == nil {
 		lc.peerKeys = make(map[string]peerKeyInfo)
+	}
+	if lc.peerKeysByID == nil {
+		lc.peerKeysByID = make(map[peerKeyIDKey]string)
 	}
 	if lc.blockedUsers == nil {
 		lc.blockedUsers = make(map[string]bool)
