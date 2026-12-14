@@ -12,12 +12,13 @@ import (
 )
 
 type PortalMetadata struct {
-	callMu              sync.RWMutex
-	NativeMuted         bool     `json:"native_muted,omitempty"`
-	ActiveCallMessageID string   `json:"active_call_message_id,omitempty"`
-	ActiveCallIsGroup   bool     `json:"active_call_is_group,omitempty"`
-	ActiveCallTimestamp int64    `json:"active_call_timestamp,omitempty"`
-	EndedCallIDs        []string `json:"ended_call_ids,omitempty"`
+	callMu                  sync.RWMutex
+	NativeMuted             bool     `json:"native_muted,omitempty"`
+	ActiveCallMessageID     string   `json:"active_call_message_id,omitempty"`
+	ActiveCallIsGroup       bool     `json:"active_call_is_group,omitempty"`
+	ActiveCallTimestamp     int64    `json:"active_call_timestamp,omitempty"`
+	LastDirectCallTimestamp int64    `json:"last_direct_call_timestamp,omitempty"`
+	EndedCallIDs            []string `json:"ended_call_ids,omitempty"`
 }
 
 func nativeMutedUntil(muted bool) time.Time {

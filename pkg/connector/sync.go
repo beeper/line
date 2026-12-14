@@ -741,6 +741,7 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 	openGroupCallIdx := -1
 	openGroupCallMediaType := ""
 	var openGroupCallTimestamp int64
+	var latestDirectCallTs int64
 	var foldedEndIDs []string
 	var pendingLiveCallEnd *line.Message
 	var pendingLiveCallTarget networkid.MessageID
@@ -834,6 +835,12 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 						openGroupCallTimestamp = 0
 						continue
 					}
+				case "":
+					if params.Forward && !lc.isOwnMID(msg.From) {
+						if tsMs := lc.parseMessageTimestamp(msg).UnixMilli(); tsMs > latestDirectCallTs {
+							latestDirectCallTs = tsMs
+						}
+					}
 				}
 			}
 			backfillMsgs = append(backfillMsgs, converted)
@@ -855,14 +862,14 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		}
 		completeCallback = func() { lc.queueCompletedBackfillReceipts(ctx, chatMID, ids) }
 	}
-	if params.Forward && (len(foldedEndIDs) > 0 || openBackfillCallID != "" || pendingLiveCallEnd != nil) {
+	if params.Forward && (len(foldedEndIDs) > 0 || openBackfillCallID != "" || latestDirectCallTs > 0 || pendingLiveCallEnd != nil) {
 		prevComplete := completeCallback
 		portal := params.Portal
 		completeCallback = func() {
 			if prevComplete != nil {
 				prevComplete()
 			}
-			if meta, ok := portal.Metadata.(*PortalMetadata); ok && (len(foldedEndIDs) > 0 || openBackfillCallID != "") {
+			if meta, ok := portal.Metadata.(*PortalMetadata); ok && (len(foldedEndIDs) > 0 || openBackfillCallID != "" || latestDirectCallTs > 0) {
 				changed := false
 				for _, endID := range foldedEndIDs {
 					if meta.recordEndedCallID(endID) {
@@ -870,6 +877,9 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 					}
 				}
 				if openBackfillCallID != "" && meta.setActiveCall(openBackfillCallID, true, openGroupCallTimestamp) {
+					changed = true
+				}
+				if latestDirectCallTs > 0 && meta.recordDirectCallTime(latestDirectCallTs) {
 					changed = true
 				}
 				if changed {

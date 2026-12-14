@@ -96,6 +96,28 @@ func (m *PortalMetadata) recordEndedCallID(id string) bool {
 	return true
 }
 
+func (m *PortalMetadata) hasDirectCallAtOrAfter(ts int64) bool {
+	if m == nil || ts <= 0 {
+		return false
+	}
+	m.callMu.RLock()
+	defer m.callMu.RUnlock()
+	return m.LastDirectCallTimestamp >= ts
+}
+
+func (m *PortalMetadata) recordDirectCallTime(ts int64) bool {
+	if m == nil || ts <= 0 {
+		return false
+	}
+	m.callMu.Lock()
+	defer m.callMu.Unlock()
+	if ts <= m.LastDirectCallTimestamp {
+		return false
+	}
+	m.LastDirectCallTimestamp = ts
+	return true
+}
+
 func activeCallMatchesTime(activeTs int64, msgTs time.Time) bool {
 	if activeTs <= 0 || msgTs.IsZero() {
 		return true
@@ -178,7 +200,8 @@ func (lc *LineClient) handleIncomingCall(op line.Operation) {
 		ID:   ringMsgID,
 		Data: callType,
 		ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data event.BeeperActionMessageCallType) (*bridgev2.ConvertedMessage, error) {
-			if portal.Metadata.(*PortalMetadata).hasEndedCallID(string(ringMsgID)) {
+			meta := portal.Metadata.(*PortalMetadata)
+			if meta.hasEndedCallID(string(ringMsgID)) || meta.hasDirectCallAtOrAfter(ts.UnixMilli()) {
 				return nil, bridgev2.ErrIgnoringRemoteEvent
 			}
 			return lc.newMessageHandler().ConvertIncomingCall(data), nil
@@ -217,9 +240,26 @@ func (lc *LineClient) configureCallEvent(messageEvent *simplevent.Message[line.M
 
 	realMsgID := networkid.MessageID(msg.ID)
 	origPre := messageEvent.PreHandleFunc
+	origPost := messageEvent.PostHandleFunc
 	origConvert := messageEvent.ConvertMessageFunc
 
 	messageEvent.Type = bridgev2.RemoteEventMessageUpsert
+	if isDirectIncoming {
+		messageEvent.PostHandleFunc = func(ctx context.Context, portal *bridgev2.Portal) {
+			if origPost != nil {
+				origPost(ctx, portal)
+			}
+			if existing, err := portal.Bridge.DB.Message.GetFirstPartByID(ctx, portal.Receiver, realMsgID); err != nil || existing == nil {
+				return
+			}
+			meta := portal.Metadata.(*PortalMetadata)
+			if meta.recordDirectCallTime(ts.UnixMilli()) {
+				if err := portal.Save(ctx); err != nil {
+					lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", portalIDStr).Msg("Failed to save direct call timestamp")
+				}
+			}
+		}
+	}
 	messageEvent.PreHandleFunc = func(ctx context.Context, portal *bridgev2.Portal) {
 		if origPre != nil {
 			origPre(ctx, portal)
@@ -285,8 +325,13 @@ func (lc *LineClient) configureCallEvent(messageEvent *simplevent.Message[line.M
 						if meta.recordEndedCallID(data.ID) {
 							changed = true
 						}
-					} else if meta.recordEndedCallID(string(targetID)) {
-						changed = true
+					} else {
+						if meta.recordEndedCallID(string(targetID)) {
+							changed = true
+						}
+						if meta.recordDirectCallTime(ts.UnixMilli()) {
+							changed = true
+						}
 					}
 					if changed {
 						if err := portal.Save(ctx); err != nil {
