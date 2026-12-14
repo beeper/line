@@ -43,7 +43,7 @@ func (lc *LineClient) HandleMatrixReadReceipt(ctx context.Context, read *bridgev
 		}
 	}
 
-	if targetID == "" || strings.HasPrefix(targetID, "$") {
+	if targetID == "" || strings.HasPrefix(targetID, "$") || strings.HasPrefix(targetID, ringCallIDPrefix) {
 		return nil
 	}
 

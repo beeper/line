@@ -125,6 +125,10 @@ func (lc *LineClient) getChatInfoForIncomingMessage(ctx context.Context, portal 
 }
 
 func (lc *LineClient) queueIncomingMessage(msg *line.Message, opType int) bool {
+	return lc.queueIncomingMessageWithCallTarget(msg, opType, "")
+}
+
+func (lc *LineClient) queueIncomingMessageWithCallTarget(msg *line.Message, opType int, forcedCallTarget networkid.MessageID) bool {
 	// Only process known content types; skip system messages (group created, member invited, etc.)
 	if !isBridgeableContentType(msg) {
 		lc.UserLogin.Bridge.Log.Debug().
@@ -170,6 +174,10 @@ func (lc *LineClient) queueIncomingMessage(msg *line.Message, opType int) bool {
 			}
 			return converted, err
 		},
+	}
+
+	if isCallMessage(msg) {
+		lc.configureCallEvent(messageEvent, msg, portalIDStr, ts, forcedCallTarget)
 	}
 
 	var remoteEvent bridgev2.RemoteEvent = messageEvent
