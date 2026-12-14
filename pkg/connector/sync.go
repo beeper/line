@@ -736,6 +736,16 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		cursor = networkid.PaginationCursor(fmt.Sprintf("%s:%s", oldest.DeliveredTime, oldest.MessageID))
 	}
 
+	portalMeta, _ := params.Portal.Metadata.(*PortalMetadata)
+	activeCallID, activeCallIsGroup, activeCallTs := portalMeta.activeCall()
+	openGroupCallIdx := -1
+	openGroupCallMediaType := ""
+	var openGroupCallTimestamp int64
+	var latestDirectCallTs int64
+	var foldedEndIDs []string
+	var pendingLiveCallEnd *line.Message
+	var pendingLiveCallTarget networkid.MessageID
+
 	// LINE returns newest-first; backfill wants oldest-first.
 	backfillMsgs := make([]*bridgev2.BackfillMessage, 0, len(msgs))
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -757,8 +767,46 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		if !isBridgeableContentType(msg) {
 			continue
 		}
+		if isCallMessage(msg) {
+			if params.Forward {
+				if existing, err := lc.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, lc.UserLogin.ID, networkid.MessageID(msg.ID)); err == nil && existing != nil {
+					continue
+				}
+			}
+			gcEvt := msg.ContentMetadata["GC_EVT_TYPE"]
+			if gcEvt == "E" {
+				if portalMeta.hasEndedCallID(msg.ID) {
+					continue
+				}
+				if openGroupCallIdx < 0 && pendingLiveCallEnd == nil && params.Forward && activeCallIsGroup && activeCallID != "" && activeCallMatchesTime(activeCallTs, lc.parseMessageTimestamp(msg)) {
+					msgCopy := *msg
+					pendingLiveCallEnd = &msgCopy
+					pendingLiveCallTarget = networkid.MessageID(activeCallID)
+					continue
+				}
+			} else if gcEvt == "" && !lc.isOwnMID(msg.From) {
+				if pendingLiveCallEnd == nil && params.Forward && !activeCallIsGroup && strings.HasPrefix(activeCallID, ringCallIDPrefix) && activeCallMatchesTime(activeCallTs, lc.parseMessageTimestamp(msg)) {
+					msgCopy := *msg
+					pendingLiveCallEnd = &msgCopy
+					pendingLiveCallTarget = networkid.MessageID(activeCallID)
+					continue
+				}
+			}
+		}
 
-		converted, err := lc.convertBackfillMessage(ctx, params.Portal, msg)
+		convertMsg := msg
+		if isCallMessage(msg) && msg.ContentMetadata["GC_EVT_TYPE"] == "E" && openGroupCallIdx >= 0 && msg.ContentMetadata["GC_MEDIA_TYPE"] == "" && openGroupCallMediaType != "" {
+			msgCopy := *msg
+			metaCopy := make(map[string]string, len(msg.ContentMetadata)+1)
+			for k, v := range msg.ContentMetadata {
+				metaCopy[k] = v
+			}
+			metaCopy["GC_MEDIA_TYPE"] = openGroupCallMediaType
+			msgCopy.ContentMetadata = metaCopy
+			convertMsg = &msgCopy
+		}
+
+		converted, err := lc.convertBackfillMessage(ctx, params.Portal, convertMsg)
 		if err != nil {
 			if ctx.Err() != nil {
 				if unblockState != nil {
@@ -770,8 +818,38 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 			converted = lc.unavailableBackfillMessage(msg)
 		}
 		if converted != nil {
+			if isCallMessage(msg) {
+				switch msg.ContentMetadata["GC_EVT_TYPE"] {
+				case "S":
+					backfillMsgs = append(backfillMsgs, converted)
+					openGroupCallIdx = len(backfillMsgs) - 1
+					openGroupCallMediaType = msg.ContentMetadata["GC_MEDIA_TYPE"]
+					openGroupCallTimestamp = lc.parseMessageTimestamp(msg).UnixMilli()
+					continue
+				case "E":
+					if openGroupCallIdx >= 0 {
+						backfillMsgs[openGroupCallIdx].ConvertedMessage = converted.ConvertedMessage
+						foldedEndIDs = append(foldedEndIDs, msg.ID)
+						openGroupCallIdx = -1
+						openGroupCallMediaType = ""
+						openGroupCallTimestamp = 0
+						continue
+					}
+				case "":
+					if params.Forward && !lc.isOwnMID(msg.From) {
+						if tsMs := lc.parseMessageTimestamp(msg).UnixMilli(); tsMs > latestDirectCallTs {
+							latestDirectCallTs = tsMs
+						}
+					}
+				}
+			}
 			backfillMsgs = append(backfillMsgs, converted)
 		}
+	}
+
+	var openBackfillCallID string
+	if params.Forward && openGroupCallIdx >= 0 {
+		openBackfillCallID = string(backfillMsgs[openGroupCallIdx].ID)
 	}
 
 	var completeCallback func()
@@ -783,6 +861,39 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 			ids = append(ids, msg.ID)
 		}
 		completeCallback = func() { lc.queueCompletedBackfillReceipts(ctx, chatMID, ids) }
+	}
+	if params.Forward && (len(foldedEndIDs) > 0 || openBackfillCallID != "" || latestDirectCallTs > 0 || pendingLiveCallEnd != nil) {
+		prevComplete := completeCallback
+		portal := params.Portal
+		completeCallback = func() {
+			if prevComplete != nil {
+				prevComplete()
+			}
+			if meta, ok := portal.Metadata.(*PortalMetadata); ok && (len(foldedEndIDs) > 0 || openBackfillCallID != "" || latestDirectCallTs > 0) {
+				changed := false
+				for _, endID := range foldedEndIDs {
+					if meta.recordEndedCallID(endID) {
+						changed = true
+					}
+				}
+				if openBackfillCallID != "" && meta.setActiveCall(openBackfillCallID, true, openGroupCallTimestamp) {
+					changed = true
+				}
+				if latestDirectCallTs > 0 && meta.recordDirectCallTime(latestDirectCallTs) {
+					changed = true
+				}
+				if changed {
+					_ = portal.Save(ctx)
+				}
+			}
+			if pendingLiveCallEnd != nil {
+				opType := OpReceiveMessage
+				if pendingLiveCallEnd.From == lc.Mid {
+					opType = OpSendMessage
+				}
+				go lc.queueIncomingMessageWithCallTarget(pendingLiveCallEnd, int(opType), pendingLiveCallTarget)
+			}
+		}
 	}
 	return &bridgev2.FetchMessagesResponse{
 		Messages:         backfillMsgs,
@@ -1090,6 +1201,12 @@ func (lc *LineClient) backfillRecentMessages(ctx context.Context, chatMID string
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", chatMID).Msg("Failed to fetch recent messages")
 		return false, nil
 	}
+	var portalMeta *PortalMetadata
+	if !lc.backfillEnabled() {
+		if portal, err := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, networkid.PortalKey{ID: makePortalID(chatMID), Receiver: lc.UserLogin.ID}); err == nil && portal != nil {
+			portalMeta, _ = portal.Metadata.(*PortalMetadata)
+		}
+	}
 	var queuedMessages []networkid.MessageID
 	queued := 0
 	skippedExisting := 0
@@ -1102,6 +1219,11 @@ func (lc *LineClient) backfillRecentMessages(ctx context.Context, chatMID string
 			continue
 		}
 		lc.cacheGroupMembersFromMessage(chatMID, msg)
+
+		if isCallMessage(msg) && msg.ContentMetadata["GC_EVT_TYPE"] == "E" && portalMeta.hasEndedCallID(msg.ID) {
+			skippedExisting++
+			continue
+		}
 
 		existing, err := lc.UserLogin.Bridge.DB.Message.GetPartByID(ctx, lc.UserLogin.ID, networkid.MessageID(msg.ID), "")
 		if err == nil && existing != nil {
@@ -2381,6 +2503,9 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 			defer lc.wg.Done()
 			lc.refreshContact(context.Background(), op.Param1)
 		}()
+
+	case OpNotifiedReceivedCall:
+		lc.handleIncomingCall(op)
 
 	case OpDeleteSelfFromChat:
 		lc.handleSelfLeave(op.Param1)

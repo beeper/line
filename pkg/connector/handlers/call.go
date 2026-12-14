@@ -11,7 +11,39 @@ import (
 	"github.com/beeper/line/pkg/line"
 )
 
-// ConvertCall converts a LINE call event to a Matrix notice message.
+func formatCallDuration(durationSec int) string {
+	mins := durationSec / 60
+	secs := durationSec % 60
+	if mins > 0 {
+		return fmt.Sprintf("%dm%02ds", mins, secs)
+	}
+	return fmt.Sprintf("%ds", secs)
+}
+
+// ConvertIncomingCall builds a live incoming-call card for LINE op 50 ringing events.
+func (h *Handler) ConvertIncomingCall(callType event.BeeperActionMessageCallType) *bridgev2.ConvertedMessage {
+	label := "voice"
+	if callType == event.BeeperActionMessageCallTypeVideo {
+		label = "video"
+	}
+	return &bridgev2.ConvertedMessage{
+		Parts: []*bridgev2.ConvertedMessagePart{
+			{
+				Type: event.EventMessage,
+				Content: &event.MessageEventContent{
+					MsgType: event.MsgText,
+					Body:    fmt.Sprintf("Incoming %s call. Use the LINE app to answer.", label),
+					BeeperActionMessage: &event.BeeperActionMessage{
+						Type:     event.BeeperActionMessageCall,
+						CallType: callType,
+					},
+				},
+			},
+		},
+	}
+}
+
+// ConvertCall converts a LINE call event to a Matrix call action message.
 func (h *Handler) ConvertCall(data line.Message, relatesTo *event.RelatesTo, fromMe bool) (*bridgev2.ConvertedMessage, error) {
 	callType := "Voice"
 	beeperCallType := event.BeeperActionMessageCallTypeVoice
@@ -30,18 +62,16 @@ func (h *Handler) ConvertCall(data line.Message, relatesTo *event.RelatesTo, fro
 		case "S":
 			body = fmt.Sprintf("Group %s call started", strings.ToLower(callType))
 		case "E":
-			body = "Group call ended"
+			if duration > 0 {
+				body = fmt.Sprintf("Group %s call (%s)", strings.ToLower(callType), formatCallDuration(duration))
+			} else {
+				body = "Group call ended"
+			}
 		default:
 			return nil, nil
 		}
 	case duration > 0:
-		mins := duration / 60
-		secs := duration % 60
-		if mins > 0 {
-			body = fmt.Sprintf("%s call (%dm%02ds)", callType, mins, secs)
-		} else {
-			body = fmt.Sprintf("%s call (%ds)", callType, secs)
-		}
+		body = fmt.Sprintf("%s call (%s)", callType, formatCallDuration(duration))
 	case fromMe:
 		body = fmt.Sprintf("Unanswered %s call", strings.ToLower(callType))
 	default:
@@ -53,7 +83,7 @@ func (h *Handler) ConvertCall(data line.Message, relatesTo *event.RelatesTo, fro
 			{
 				Type: event.EventMessage,
 				Content: &event.MessageEventContent{
-					MsgType:   event.MsgNotice,
+					MsgType:   event.MsgText,
 					Body:      body,
 					RelatesTo: relatesTo,
 					BeeperActionMessage: &event.BeeperActionMessage{
