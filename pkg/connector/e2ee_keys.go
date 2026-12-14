@@ -298,12 +298,23 @@ func (lc *LineClient) ensurePeerKeyByID(ctx context.Context, mid string, keyID i
 		lc.peerKeys = make(map[string]peerKeyInfo)
 	}
 	cached, ok := lc.peerKeys[mid]
+	var cachedByID string
+	var okByID bool
+	if lc.peerKeysByID != nil {
+		cachedByID, okByID = lc.peerKeysByID[peerKeyIDKey{mid: mid, keyID: keyID}]
+	}
 	lc.cacheMu.Unlock()
 	if ok && cached.raw == keyID && cached.pub != "" {
 		if lc.E2EE != nil {
 			lc.E2EE.RegisterPeerPublicKey(cached.raw, cached.pub)
 		}
 		return cached.raw, cached.pub, nil
+	}
+	if okByID && cachedByID != "" {
+		if lc.E2EE != nil {
+			lc.E2EE.RegisterPeerPublicKey(keyID, cachedByID)
+		}
+		return keyID, cachedByID, nil
 	}
 
 	// keyVersion 1
@@ -323,15 +334,18 @@ func (lc *LineClient) ensurePeerKeyByID(ctx context.Context, mid string, keyID i
 		return 0, "", fmt.Errorf("fetched key ID %d does not match requested %d", resKeyID, keyID)
 	}
 
-	pk := peerKeyInfo{raw: int(resKeyID), pub: res.PublicKey}
-	// Cache the fetched key so subsequent lookups reuse it.
+	// Cache specific key IDs separately so decrypting historical messages never
+	// overwrites the peer's active negotiated sending key in lc.peerKeys[mid].
 	lc.cacheMu.Lock()
-	lc.peerKeys[mid] = pk
+	if lc.peerKeysByID == nil {
+		lc.peerKeysByID = make(map[peerKeyIDKey]string)
+	}
+	lc.peerKeysByID[peerKeyIDKey{mid: mid, keyID: int(resKeyID)}] = res.PublicKey
 	lc.cacheMu.Unlock()
 	if lc.E2EE != nil {
-		lc.E2EE.RegisterPeerPublicKey(pk.raw, pk.pub)
+		lc.E2EE.RegisterPeerPublicKey(int(resKeyID), res.PublicKey)
 	}
-	return pk.raw, pk.pub, nil
+	return int(resKeyID), res.PublicKey, nil
 }
 
 func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Message) {
