@@ -39,7 +39,6 @@ const (
 	unblockBackfillPortalPollInterval         = 500 * time.Millisecond
 	unblockBackfillFrameworkGrace             = 10 * time.Second
 	unblockBackfillFrameworkCompletionTimeout = 2 * time.Minute
-	groupPortalCreateWait                     = 30 * time.Second
 	beeperExcludeFromTimelineKey              = "com.beeper.exclude_from_timeline"
 	maxReconnectDelay                         = 5 * time.Minute
 	opRevisionSaveInterval                    = 30 * time.Second
@@ -116,6 +115,7 @@ var (
 		return client.ListenSSE(ctx, localRev, handler)
 	}
 	sseReconnectDelay        = 3 * time.Second
+	groupPortalCreateWait    = 30 * time.Second
 	runSilentUnblockBackfill = func(ctx context.Context, lc *LineClient, mid string) {
 		lc.silentBackfillRecentMessages(ctx, mid, startupBackfillMessageLimit)
 	}
@@ -123,7 +123,7 @@ var (
 
 func (lc *LineClient) getMessageBoxesWithRecovery(ctx context.Context, opts line.MessageBoxesOptions) (*line.MessageBoxesResponse, error) {
 	_, res, err := callLineResult(lc, ctx, func(client *line.Client) (*line.MessageBoxesResponse, error) {
-		return client.GetMessageBoxes(opts)
+		return client.GetMessageBoxesContext(ctx, opts)
 	})
 	return res, err
 }
@@ -131,6 +131,7 @@ func (lc *LineClient) getMessageBoxesWithRecovery(ctx context.Context, opts line
 func (lc *LineClient) fetchAllMessageBoxes(ctx context.Context, opts line.MessageBoxesOptions) ([]line.MessageBox, error) {
 	var boxes []line.MessageBox
 	seenCursors := make(map[string]struct{})
+	epoch := lc.activeMessageBoxEpoch()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -139,8 +140,15 @@ func (lc *LineClient) fetchAllMessageBoxes(ctx context.Context, opts line.Messag
 		if err != nil {
 			return nil, err
 		}
+		lc.saveMessageBoxRemovals(ctx, res.MessageBoxes)
 		boxes = append(boxes, res.MessageBoxes...)
-		if !res.HasNext || len(res.MessageBoxes) == 0 {
+		if !res.HasNext {
+			if opts.ActiveOnly && !opts.UnreadOnly {
+				lc.reconcileMessageBoxes(ctx, boxes, epoch)
+			}
+			return boxes, nil
+		}
+		if len(res.MessageBoxes) == 0 {
 			return boxes, nil
 		}
 
@@ -278,6 +286,15 @@ func (lc *LineClient) syncDMChats(ctx context.Context) {
 }
 
 func (lc *LineClient) syncMessageBoxes(ctx context.Context) ([]line.MessageBox, bool) {
+	boxes, ok := lc.fetchSyncMessageBoxes(ctx)
+	if !ok {
+		return nil, false
+	}
+	lc.processMessageBoxes(ctx, boxes)
+	return boxes, true
+}
+
+func (lc *LineClient) fetchSyncMessageBoxes(ctx context.Context) ([]line.MessageBox, bool) {
 	backfillEnabled := lc.backfillEnabled()
 	opts := line.MessageBoxesOptions{
 		ActiveOnly:                     true,
@@ -291,7 +308,11 @@ func (lc *LineClient) syncMessageBoxes(ctx context.Context) ([]line.MessageBox, 
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch message boxes for DM sync")
 		return nil, false
 	}
+	return messageBoxes, true
+}
 
+func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []line.MessageBox) {
+	backfillEnabled := lc.backfillEnabled()
 	type dmResync struct {
 		mid                string
 		checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
@@ -304,11 +325,12 @@ func (lc *LineClient) syncMessageBoxes(ctx context.Context) ([]line.MessageBox, 
 		if lc.isUserBlocked(mid) {
 			continue
 		}
+		deliveredID := lastDeliveredMessageID(box)
+		if (box.LastRemovedMessageID != "" && messageBoxRemoved(box)) || lc.shouldSkipDeletedChat(mid, deliveredID) {
+			continue
+		}
 		var checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
-		if backfillEnabled && box.LastDeliveredMessageID != nil && box.LastDeliveredMessageID.MessageID != "" {
-			if lc.shouldSkipDeletedChat(mid, box.LastDeliveredMessageID.MessageID) {
-				continue
-			}
+		if deliveredID != "" && backfillEnabled {
 			checkNeedsBackfill = lc.messageBoxNeedsBackfill(*box.LastDeliveredMessageID)
 		}
 		if isChatMID(mid) {
@@ -336,7 +358,6 @@ func (lc *LineClient) syncMessageBoxes(ctx context.Context) ([]line.MessageBox, 
 			lc.queueCatchUpReadReceipt(dm.mid, dm.lastSeen)
 		}
 	}
-	return messageBoxes, true
 }
 
 func (lc *LineClient) queueCatchUpReadReceipt(mid, lastSeen string) {
@@ -377,6 +398,38 @@ func (lc *LineClient) queueDMChatResync(ctx context.Context, mid string, createP
 	dmType := database.RoomTypeDM
 	chatName := contact.EffectiveDisplayName()
 	portalKey := networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID}
+	dmInfo := &bridgev2.ChatInfo{
+		Type:        &dmType,
+		Name:        &chatName,
+		Avatar:      lc.avatarFromPicturePath(contact.PicturePath),
+		CanBackfill: canBackfill,
+		Members: &bridgev2.ChatMemberList{
+			IsFull:                     true,
+			ExcludeChangesFromTimeline: true,
+			MemberMap: chatMemberMapFromList([]bridgev2.ChatMember{
+				{
+					EventSender: bridgev2.EventSender{
+						IsFromMe: true,
+						Sender:   networkid.UserID(lc.UserLogin.ID),
+					},
+					Membership: event.MembershipJoin,
+					PowerLevel: ptr.Ptr(100),
+				},
+				{
+					EventSender: bridgev2.EventSender{
+						Sender: makeUserID(mid),
+					},
+					UserInfo:   lc.cachedUserInfo(mid),
+					Membership: event.MembershipJoin,
+					PowerLevel: ptr.Ptr(0),
+				},
+			}),
+		},
+		ExcludeChangesFromTimeline: true,
+	}
+	if contact.HasSettings {
+		lc.setNativeMute(ctx, dmInfo, mid, contact.NotificationDisabled())
+	}
 	lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
@@ -384,35 +437,7 @@ func (lc *LineClient) queueDMChatResync(ctx context.Context, mid string, createP
 			Timestamp:    time.Now(),
 			CreatePortal: createPortal,
 		},
-		ChatInfo: &bridgev2.ChatInfo{
-			Type:        &dmType,
-			Name:        &chatName,
-			Avatar:      lc.avatarFromPicturePath(contact.PicturePath),
-			CanBackfill: canBackfill,
-			Members: &bridgev2.ChatMemberList{
-				IsFull:                     true,
-				ExcludeChangesFromTimeline: true,
-				MemberMap: chatMemberMapFromList([]bridgev2.ChatMember{
-					{
-						EventSender: bridgev2.EventSender{
-							IsFromMe: true,
-							Sender:   networkid.UserID(lc.UserLogin.ID),
-						},
-						Membership: event.MembershipJoin,
-						PowerLevel: ptr.Ptr(100),
-					},
-					{
-						EventSender: bridgev2.EventSender{
-							Sender: makeUserID(mid),
-						},
-						UserInfo:   lc.cachedUserInfo(mid),
-						Membership: event.MembershipJoin,
-						PowerLevel: ptr.Ptr(0),
-					},
-				}),
-			},
-			ExcludeChangesFromTimeline: true,
-		},
+		ChatInfo:               dmInfo,
 		CheckNeedsBackfillFunc: checkNeedsBackfill,
 	})
 }
@@ -711,6 +736,16 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		cursor = networkid.PaginationCursor(fmt.Sprintf("%s:%s", oldest.DeliveredTime, oldest.MessageID))
 	}
 
+	portalMeta, _ := params.Portal.Metadata.(*PortalMetadata)
+	activeCallID, activeCallIsGroup, activeCallTs := portalMeta.activeCall()
+	openGroupCallIdx := -1
+	openGroupCallMediaType := ""
+	var openGroupCallTimestamp int64
+	var latestDirectCallTs int64
+	var foldedEndIDs []string
+	var pendingLiveCallEnd *line.Message
+	var pendingLiveCallTarget networkid.MessageID
+
 	// LINE returns newest-first; backfill wants oldest-first.
 	backfillMsgs := make([]*bridgev2.BackfillMessage, 0, len(msgs))
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -732,8 +767,46 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		if !isBridgeableContentType(msg) {
 			continue
 		}
+		if isCallMessage(msg) {
+			if params.Forward {
+				if existing, err := lc.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, lc.UserLogin.ID, networkid.MessageID(msg.ID)); err == nil && existing != nil {
+					continue
+				}
+			}
+			gcEvt := msg.ContentMetadata["GC_EVT_TYPE"]
+			if gcEvt == "E" {
+				if portalMeta.hasEndedCallID(msg.ID) {
+					continue
+				}
+				if openGroupCallIdx < 0 && pendingLiveCallEnd == nil && params.Forward && activeCallIsGroup && activeCallID != "" && activeCallMatchesTime(activeCallTs, lc.parseMessageTimestamp(msg)) {
+					msgCopy := *msg
+					pendingLiveCallEnd = &msgCopy
+					pendingLiveCallTarget = networkid.MessageID(activeCallID)
+					continue
+				}
+			} else if gcEvt == "" && !lc.isOwnMID(msg.From) {
+				if pendingLiveCallEnd == nil && params.Forward && !activeCallIsGroup && strings.HasPrefix(activeCallID, ringCallIDPrefix) && activeCallMatchesTime(activeCallTs, lc.parseMessageTimestamp(msg)) {
+					msgCopy := *msg
+					pendingLiveCallEnd = &msgCopy
+					pendingLiveCallTarget = networkid.MessageID(activeCallID)
+					continue
+				}
+			}
+		}
 
-		converted, err := lc.convertBackfillMessage(ctx, params.Portal, msg)
+		convertMsg := msg
+		if isCallMessage(msg) && msg.ContentMetadata["GC_EVT_TYPE"] == "E" && openGroupCallIdx >= 0 && msg.ContentMetadata["GC_MEDIA_TYPE"] == "" && openGroupCallMediaType != "" {
+			msgCopy := *msg
+			metaCopy := make(map[string]string, len(msg.ContentMetadata)+1)
+			for k, v := range msg.ContentMetadata {
+				metaCopy[k] = v
+			}
+			metaCopy["GC_MEDIA_TYPE"] = openGroupCallMediaType
+			msgCopy.ContentMetadata = metaCopy
+			convertMsg = &msgCopy
+		}
+
+		converted, err := lc.convertBackfillMessage(ctx, params.Portal, convertMsg)
 		if err != nil {
 			if ctx.Err() != nil {
 				if unblockState != nil {
@@ -745,8 +818,38 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 			converted = lc.unavailableBackfillMessage(msg)
 		}
 		if converted != nil {
+			if isCallMessage(msg) {
+				switch msg.ContentMetadata["GC_EVT_TYPE"] {
+				case "S":
+					backfillMsgs = append(backfillMsgs, converted)
+					openGroupCallIdx = len(backfillMsgs) - 1
+					openGroupCallMediaType = msg.ContentMetadata["GC_MEDIA_TYPE"]
+					openGroupCallTimestamp = lc.parseMessageTimestamp(msg).UnixMilli()
+					continue
+				case "E":
+					if openGroupCallIdx >= 0 {
+						backfillMsgs[openGroupCallIdx].ConvertedMessage = converted.ConvertedMessage
+						foldedEndIDs = append(foldedEndIDs, msg.ID)
+						openGroupCallIdx = -1
+						openGroupCallMediaType = ""
+						openGroupCallTimestamp = 0
+						continue
+					}
+				case "":
+					if params.Forward && !lc.isOwnMID(msg.From) {
+						if tsMs := lc.parseMessageTimestamp(msg).UnixMilli(); tsMs > latestDirectCallTs {
+							latestDirectCallTs = tsMs
+						}
+					}
+				}
+			}
 			backfillMsgs = append(backfillMsgs, converted)
 		}
+	}
+
+	var openBackfillCallID string
+	if params.Forward && openGroupCallIdx >= 0 {
+		openBackfillCallID = string(backfillMsgs[openGroupCallIdx].ID)
 	}
 
 	var completeCallback func()
@@ -758,6 +861,39 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 			ids = append(ids, msg.ID)
 		}
 		completeCallback = func() { lc.queueCompletedBackfillReceipts(ctx, chatMID, ids) }
+	}
+	if params.Forward && (len(foldedEndIDs) > 0 || openBackfillCallID != "" || latestDirectCallTs > 0 || pendingLiveCallEnd != nil) {
+		prevComplete := completeCallback
+		portal := params.Portal
+		completeCallback = func() {
+			if prevComplete != nil {
+				prevComplete()
+			}
+			if meta, ok := portal.Metadata.(*PortalMetadata); ok && (len(foldedEndIDs) > 0 || openBackfillCallID != "" || latestDirectCallTs > 0) {
+				changed := false
+				for _, endID := range foldedEndIDs {
+					if meta.recordEndedCallID(endID) {
+						changed = true
+					}
+				}
+				if openBackfillCallID != "" && meta.setActiveCall(openBackfillCallID, true, openGroupCallTimestamp) {
+					changed = true
+				}
+				if latestDirectCallTs > 0 && meta.recordDirectCallTime(latestDirectCallTs) {
+					changed = true
+				}
+				if changed {
+					_ = portal.Save(ctx)
+				}
+			}
+			if pendingLiveCallEnd != nil {
+				opType := OpReceiveMessage
+				if pendingLiveCallEnd.From == lc.Mid {
+					opType = OpSendMessage
+				}
+				go lc.queueIncomingMessageWithCallTarget(pendingLiveCallEnd, int(opType), pendingLiveCallTarget)
+			}
+		}
 	}
 	return &bridgev2.FetchMessagesResponse{
 		Messages:         backfillMsgs,
@@ -1025,7 +1161,7 @@ func (lc *LineClient) prefetchMessageBoxes(ctx context.Context, messageBoxes []l
 	// a hidden resync so a truncated recent-message window cannot leave a room
 	// at an old membership or name.
 	if backfilledSystemEvents.Load() && ctx.Err() == nil {
-		lc.syncChatsNow(ctx)
+		lc.syncChatsNow(ctx, messageBoxMap(messageBoxes))
 	}
 }
 
@@ -1065,6 +1201,12 @@ func (lc *LineClient) backfillRecentMessages(ctx context.Context, chatMID string
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", chatMID).Msg("Failed to fetch recent messages")
 		return false, nil
 	}
+	var portalMeta *PortalMetadata
+	if !lc.backfillEnabled() {
+		if portal, err := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, networkid.PortalKey{ID: makePortalID(chatMID), Receiver: lc.UserLogin.ID}); err == nil && portal != nil {
+			portalMeta, _ = portal.Metadata.(*PortalMetadata)
+		}
+	}
 	var queuedMessages []networkid.MessageID
 	queued := 0
 	skippedExisting := 0
@@ -1077,6 +1219,11 @@ func (lc *LineClient) backfillRecentMessages(ctx context.Context, chatMID string
 			continue
 		}
 		lc.cacheGroupMembersFromMessage(chatMID, msg)
+
+		if isCallMessage(msg) && msg.ContentMetadata["GC_EVT_TYPE"] == "E" && portalMeta.hasEndedCallID(msg.ID) {
+			skippedExisting++
+			continue
+		}
 
 		existing, err := lc.UserLogin.Bridge.DB.Message.GetPartByID(ctx, lc.UserLogin.ID, networkid.MessageID(msg.ID), "")
 		if err == nil && existing != nil {
@@ -1127,12 +1274,22 @@ func (lc *LineClient) backfillRecentMessages(ctx context.Context, chatMID string
 	return systemEvents > 0, queuedMessages
 }
 
-func (lc *LineClient) syncChats(ctx context.Context) {
-	defer lc.wg.Done()
-	lc.syncChatsNow(ctx)
+func messageBoxMap(boxes []line.MessageBox) map[string]line.MessageBox {
+	byID := make(map[string]line.MessageBox, len(boxes))
+	for _, box := range boxes {
+		if box.ID != "" {
+			byID[box.ID] = box
+		}
+	}
+	return byID
 }
 
-func (lc *LineClient) syncChatsNow(ctx context.Context) {
+func (lc *LineClient) syncChats(ctx context.Context) {
+	defer lc.wg.Done()
+	lc.syncChatsNow(ctx, nil)
+}
+
+func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]line.MessageBox) {
 	client, midsResp, err := callLineResult(lc, ctx, func(client *line.Client) (*line.GetAllChatMidsResponse, error) {
 		return client.GetAllChatMids(true, true)
 	})
@@ -1179,25 +1336,62 @@ func (lc *LineClient) syncChatsNow(ctx context.Context) {
 			lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch contacts for batch of chats")
 		}
 
+		existingPortals := make(map[string]*bridgev2.Portal, len(chatsResp.Chats))
+		checkBoxMIDs := make([]string, 0, len(chatsResp.Chats))
+		checkBoxSet := make(map[string]struct{}, len(chatsResp.Chats))
 		for _, chat := range chatsResp.Chats {
 			portalKey := networkid.PortalKey{ID: makePortalID(chat.ChatMid), Receiver: lc.UserLogin.ID}
-
 			existingPortal, err := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, portalKey)
 			if err != nil {
 				lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", chat.ChatMid).Msg("Failed to find existing group portal before sync")
 			}
-			if (existingPortal == nil || existingPortal.MXID == "") && lc.shouldSkipDeletedChat(chat.ChatMid, "") {
-				var boxes map[string]line.MessageBox
-				client, boxes, err = callLineResultUsing(lc, ctx, client, func(client *line.Client) (map[string]line.MessageBox, error) {
-					return client.GetMessageBoxesByIDsContext(ctx, []string{chat.ChatMid})
-				})
-				if err != nil {
-					lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", chat.ChatMid).Msg("Failed to fetch deleted group's latest message ID")
-					continue
-				}
-				latest := boxes[chat.ChatMid].LastDeliveredMessageID
-				if latest == nil || lc.shouldSkipDeletedChat(chat.ChatMid, latest.MessageID) {
-					continue
+			existingPortals[chat.ChatMid] = existingPortal
+			if existingPortal != nil && existingPortal.MXID != "" {
+				continue
+			}
+			_, isMemberChat := memberChatMids[chat.ChatMid]
+			knownDeleted := lc.shouldSkipDeletedChat(chat.ChatMid, "")
+			if !isMemberChat && !knownDeleted {
+				continue
+			}
+			_, inActiveBoxes := activeBoxes[chat.ChatMid]
+			if activeBoxes == nil || !inActiveBoxes || knownDeleted {
+				checkBoxMIDs = append(checkBoxMIDs, chat.ChatMid)
+				checkBoxSet[chat.ChatMid] = struct{}{}
+			}
+		}
+
+		var checkedBoxes map[string]line.MessageBox
+		var checkedBoxesErr error
+		if len(checkBoxMIDs) > 0 {
+			client, checkedBoxes, checkedBoxesErr = callLineResultUsing(lc, ctx, client, func(client *line.Client) (map[string]line.MessageBox, error) {
+				return client.GetMessageBoxesByIDsContext(ctx, checkBoxMIDs)
+			})
+			if checkedBoxesErr != nil {
+				lc.UserLogin.Bridge.Log.Warn().Err(checkedBoxesErr).Int("count", len(checkBoxMIDs)).Msg("Failed to fetch group message boxes before sync")
+			} else if len(checkedBoxes) > 0 {
+				lc.saveMessageBoxRemovals(ctx, slices.Collect(maps.Values(checkedBoxes)))
+			}
+		}
+
+		for _, chat := range chatsResp.Chats {
+			portalKey := networkid.PortalKey{ID: makePortalID(chat.ChatMid), Receiver: lc.UserLogin.ID}
+			existingPortal := existingPortals[chat.ChatMid]
+			if existingPortal == nil || existingPortal.MXID == "" {
+				if _, wasChecked := checkBoxSet[chat.ChatMid]; wasChecked {
+					if checkedBoxesErr != nil {
+						if lc.shouldSkipDeletedChat(chat.ChatMid, "") {
+							continue
+						}
+					} else {
+						box, hasBox := checkedBoxes[chat.ChatMid]
+						if hasBox && box.LastRemovedMessageID != "" && messageBoxRemoved(box) {
+							continue
+						}
+						if lc.shouldSkipDeletedChat(chat.ChatMid, "") && (!hasBox || box.LastDeliveredMessageID == nil || lc.shouldSkipDeletedChat(chat.ChatMid, box.LastDeliveredMessageID.MessageID)) {
+							continue
+						}
+					}
 				}
 			}
 
@@ -1415,11 +1609,7 @@ func (lc *LineClient) chatToChatInfo(ctx context.Context, chat *line.Chat, exclu
 		info.Members.PowerLevels = lineGroupPowerLevels()
 	}
 	if chat.Extra.GroupExtra != nil {
-		mutedUntil := bridgev2.Unmuted
-		if chat.NotificationDisabled {
-			mutedUntil = event.MutedForever
-		}
-		info.UserLocal = &bridgev2.UserLocalPortalInfo{MutedUntil: &mutedUntil}
+		lc.setNativeMute(ctx, info, chat.ChatMid, chat.NotificationDisabled)
 	}
 	// GetChats can omit self from both lists, so only confirmed membership clears a request.
 	if selfInvitePending {
@@ -2123,9 +2313,16 @@ func (lc *LineClient) resyncSkippedOperations(ctx context.Context, reason string
 		lc.queueUnblockedDMRestore(ctx, mid, reason)
 	}
 	if lc.backfillEnabled() {
-		// Queue chat portals and catch-up resyncs before later live ops can advance the backfill anchor.
-		lc.syncChatsNow(ctx)
-		if boxes, ok := lc.syncMessageBoxes(ctx); ok {
+		// Fetch boxes first so pre-sync removals are recorded before group portals are created,
+		// then queue group portals before catch-up resyncs.
+		boxes, ok := lc.fetchSyncMessageBoxes(ctx)
+		var activeBoxes map[string]line.MessageBox
+		if ok {
+			activeBoxes = messageBoxMap(boxes)
+		}
+		lc.syncChatsNow(ctx, activeBoxes)
+		if ok {
+			lc.processMessageBoxes(ctx, boxes)
 			lc.wg.Add(1)
 			go func() {
 				defer lc.wg.Done()
@@ -2290,12 +2487,25 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 		// is never useful; without batch sending, restore the empty room instead.
 		lc.queueUnblockedDMRestore(ctx, mid, "op_unblock")
 
+	case OpUpdateProfile:
+		lc.wg.Add(1)
+		go func() {
+			defer lc.wg.Done()
+			if !lc.syncRemoteProfile(ctx) {
+				return
+			}
+			lc.resendConnectedStateIfConnected(ctx)
+		}()
+
 	case OpContactUpdate, OpNotifiedUpdateProfile:
 		lc.wg.Add(1)
 		go func() {
 			defer lc.wg.Done()
 			lc.refreshContact(context.Background(), op.Param1)
 		}()
+
+	case OpNotifiedReceivedCall:
+		lc.handleIncomingCall(op)
 
 	case OpDeleteSelfFromChat:
 		lc.handleSelfLeave(op.Param1)
@@ -2510,9 +2720,11 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 			if (opType == OpSendMessage && isOBSMedia) || (opType == OpSendContent && !isOBSMedia) {
 				return
 			}
-			if lc.shouldSkipDeletedChat(portalMIDForMessage(op.Message, op.Type), op.Message.ID) {
+			chatMID := portalMIDForMessage(op.Message, op.Type)
+			if lc.shouldSkipDeletedChat(chatMID, op.Message.ID) {
 				return
 			}
+			lc.noteActiveMessageBox(chatMID, op.Message.ID)
 			if ContentType(op.Message.ContentType) == ContentSystem {
 				lc.handleSystemMessage(op)
 			} else {
@@ -2558,17 +2770,21 @@ func (lc *LineClient) refreshContact(ctx context.Context, mid string) {
 	}
 	dmType := database.RoomTypeDM
 	portalKey := networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID}
+	dmInfo := &bridgev2.ChatInfo{
+		Type:   &dmType,
+		Name:   &name,
+		Avatar: lc.avatarFromPicturePath(contact.PicturePath),
+	}
+	if contact.HasSettings {
+		lc.setNativeMute(ctx, dmInfo, mid, contact.NotificationDisabled())
+	}
 	lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventChatResync,
 			PortalKey: portalKey,
 			Timestamp: time.Now(),
 		},
-		ChatInfo: &bridgev2.ChatInfo{
-			Type:   &dmType,
-			Name:   &name,
-			Avatar: lc.avatarFromPicturePath(contact.PicturePath),
-		},
+		ChatInfo: dmInfo,
 	})
 	lc.refreshGroupsForContact(ctx, mid)
 }
@@ -2703,6 +2919,12 @@ func (lc *LineClient) syncSingleChat(ctx context.Context, op line.Operation) {
 	chat := chatsResp.Chats[0]
 
 	portalKey := networkid.PortalKey{ID: makePortalID(chat.ChatMid), Receiver: lc.UserLogin.ID}
+	info := &bridgev2.ChatInfo{
+		Avatar: lc.avatarFromPicturePath(chat.PicturePath),
+	}
+	if chat.Extra.GroupExtra != nil {
+		lc.setNativeMute(ctx, info, chat.ChatMid, chat.NotificationDisabled)
+	}
 
 	// Use ChatInfoChange to only update avatar (and other non-name metadata).
 	// Name updates are handled by handleGroupRename from contentType=18 messages,
@@ -2715,9 +2937,7 @@ func (lc *LineClient) syncSingleChat(ctx context.Context, op line.Operation) {
 			Timestamp: time.Now(),
 		},
 		ChatInfoChange: &bridgev2.ChatInfoChange{
-			ChatInfo: &bridgev2.ChatInfo{
-				Avatar: lc.avatarFromPicturePath(chat.PicturePath),
-			},
+			ChatInfo: info,
 		},
 	})
 }
@@ -2851,6 +3071,7 @@ func (lc *LineClient) handleSelfLeave(chatMid string) {
 }
 
 func (lc *LineClient) handleSelfLeaveWithSender(chatMid string, changeSender bridgev2.EventSender) {
+	lc.forgetActiveMessageBox(chatMid, nil)
 	lc.cacheMu.Lock()
 	delete(lc.groupMemberCache, chatMid)
 	lc.cacheMu.Unlock()

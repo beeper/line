@@ -1,12 +1,13 @@
 package line
 
 import (
-	"encoding/json"
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
-	"strings"
 	"testing"
+
+	"github.com/beeper/line/pkg/thrift"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -15,11 +16,15 @@ func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return fn(req)
 }
 
-func newReactionTestClient(t *testing.T, wantPath string, body *string) *Client {
-	return newReactionTestClientWithResponse(t, wantPath, `{"code":0,"message":"ok","data":null}`, body)
+func newReactionTestClient(t *testing.T, wantMethod string, capturedArgs *thrift.Struct) *Client {
+	reply, err := thrift.WriteCompactReply(wantMethod, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newReactionTestClientWithResponse(t, TalkPath, wantMethod, reply, capturedArgs)
 }
 
-func newReactionTestClientWithResponse(t *testing.T, wantPath, responseBody string, body *string) *Client {
+func newReactionTestClientWithResponse(t *testing.T, wantPath, wantMethod string, responseBody []byte, capturedArgs *thrift.Struct) *Client {
 	t.Helper()
 	client := NewClient("test-token")
 	client.HTTPClient = &http.Client{
@@ -31,13 +36,20 @@ func newReactionTestClientWithResponse(t *testing.T, wantPath, responseBody stri
 			if err != nil {
 				t.Fatal(err)
 			}
-			if body != nil {
-				*body = string(data)
+			method, args, err := thrift.ReadCompactReply(data)
+			if err != nil {
+				t.Fatalf("decode request: %v", err)
+			}
+			if wantMethod != "" && method != wantMethod {
+				t.Fatalf("method = %q, want %q", method, wantMethod)
+			}
+			if capturedArgs != nil {
+				*capturedArgs = args
 			}
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     make(http.Header),
-				Body:       io.NopCloser(strings.NewReader(responseBody)),
+				Body:       io.NopCloser(bytes.NewReader(responseBody)),
 			}, nil
 		}),
 	}
@@ -45,8 +57,8 @@ func newReactionTestClientWithResponse(t *testing.T, wantPath, responseBody stri
 }
 
 func TestReactRequestBody(t *testing.T) {
-	var body string
-	client := newReactionTestClient(t, "/api/talk/thrift/Talk/TalkService/react", &body)
+	var args thrift.Struct
+	client := newReactionTestClient(t, "react", &args)
 	err := client.React(123, "616934195205767730", ReactionType{
 		PaidReactionType: &PaidReactionType{
 			ProductID:    "670e0cce840a8236ddd4ee4c",
@@ -59,58 +71,81 @@ func TestReactRequestBody(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var args []ReactRequest
-	if err = json.Unmarshal([]byte(body), &args); err != nil {
-		t.Fatal(err)
+	req := args.Struct(1)
+	if req.I32(1) != 123 || req.I64(2) != 616934195205767730 {
+		t.Fatalf("request seq/message = %d/%d, want 123/616934195205767730", req.I32(1), req.I64(2))
 	}
-	if len(args) != 1 {
-		t.Fatalf("arg count = %d, want 1", len(args))
-	}
-	req := args[0]
-	if req.ReqSeq != 123 || req.MessageID != "616934195205767730" {
-		t.Fatalf("request seq/message = %d/%s, want 123/616934195205767730", req.ReqSeq, req.MessageID)
-	}
-	if req.ReactionType.PaidReactionType == nil {
+	paid := req.Struct(3).Struct(2)
+	if paid == nil {
 		t.Fatal("paidReactionType missing")
 	}
-	if req.ReactionType.PaidReactionType.ProductID != "670e0cce840a8236ddd4ee4c" ||
-		req.ReactionType.PaidReactionType.EmojiID != "211" ||
-		req.ReactionType.PaidReactionType.ResourceType != 1 ||
-		req.ReactionType.PaidReactionType.Version != 1 {
-		t.Fatalf("paidReactionType = %#v", req.ReactionType.PaidReactionType)
+	if paid.Str(1) != "670e0cce840a8236ddd4ee4c" ||
+		paid.Str(2) != "211" ||
+		paid.I32(3) != 1 ||
+		paid.I64(4) != 1 {
+		t.Fatalf("paidReactionType = %#v", paid)
 	}
 }
 
 func TestCancelReactionRequestBody(t *testing.T) {
-	var body string
-	client := newReactionTestClient(t, "/api/talk/thrift/Talk/TalkService/cancelReaction", &body)
+	var args thrift.Struct
+	client := newReactionTestClient(t, "cancelReaction", &args)
 	err := client.CancelReaction(123, "616934195205767730")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	var args []CancelReactionRequest
-	if err = json.Unmarshal([]byte(body), &args); err != nil {
-		t.Fatal(err)
-	}
-	if len(args) != 1 {
-		t.Fatalf("arg count = %d, want 1", len(args))
-	}
-	if args[0].ReqSeq != 123 || args[0].MessageID != "616934195205767730" {
-		t.Fatalf("request seq/message = %d/%s, want 123/616934195205767730", args[0].ReqSeq, args[0].MessageID)
+	req := args.Struct(1)
+	if req.I32(1) != 123 || req.I64(2) != 616934195205767730 {
+		t.Fatalf("request seq/message = %d/%d, want 123/616934195205767730", req.I32(1), req.I64(2))
 	}
 }
 
 func TestGetRecentMessagesV2AcceptsPaidReactionStringVersion(t *testing.T) {
-	client := newReactionTestClientWithResponse(
-		t,
-		"/api/talk/thrift/Talk/TalkService/getRecentMessagesV2",
-		`{"code":0,"message":"ok","data":[
-			{"id":"newer"},
-			{"id":"affected","reactions":[{"fromUserMid":"U-paid","atMillis":"1784930400456","reactionType":{"paidReactionType":{"productId":"product","emojiId":"143","resourceType":1,"version":"1"}}}]}
-		]}`,
-		nil,
-	)
+	reply, err := thrift.WriteCompactReply("getRecentMessagesV2", 0, []thrift.Field{{
+		ID:   0,
+		Type: thrift.TypeList,
+		Value: thrift.List{
+			ElemType: thrift.TypeStruct,
+			Items: []any{
+				[]thrift.Field{{ID: 4, Type: thrift.TypeString, Value: "newer"}},
+				[]thrift.Field{
+					{ID: 4, Type: thrift.TypeString, Value: "affected"},
+					{
+						ID:   27,
+						Type: thrift.TypeList,
+						Value: thrift.List{
+							ElemType: thrift.TypeStruct,
+							Items: []any{
+								[]thrift.Field{
+									{ID: 1, Type: thrift.TypeString, Value: "U-paid"},
+									{ID: 2, Type: thrift.TypeI64, Value: int64(1784930400456)},
+									{
+										ID:   3,
+										Type: thrift.TypeStruct,
+										Value: []thrift.Field{{
+											ID:   2,
+											Type: thrift.TypeStruct,
+											Value: []thrift.Field{
+												{ID: 1, Type: thrift.TypeString, Value: "product"},
+												{ID: 2, Type: thrift.TypeString, Value: "143"},
+												{ID: 3, Type: thrift.TypeI32, Value: int32(1)},
+												{ID: 4, Type: thrift.TypeI64, Value: int64(1)},
+											},
+										}},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newReactionTestClientWithResponse(t, TalkPath, "getRecentMessagesV2", reply, nil)
 
 	messages, err := client.GetRecentMessagesV2("U-chat", 50)
 	if err != nil {
@@ -126,8 +161,19 @@ func TestGetRecentMessagesV2AcceptsPaidReactionStringVersion(t *testing.T) {
 }
 
 func TestReactNonZeroWrapperKeepsInvalidPaidReactionDetails(t *testing.T) {
-	client := newReactionTestClientWithResponse(t, "/api/talk/thrift/Talk/TalkService/react", `{"code":10051,"message":"RESPONSE_ERROR","data":{"name":"TalkException","message":"TalkException","code":0,"reason":"Invalid paidReactionType in reactionType","parameterMap":null}}`, nil)
-	err := client.React(123, "616934195205767730", ReactionType{
+	reply, err := thrift.WriteCompactReply("react", 0, []thrift.Field{{
+		ID:   1,
+		Type: thrift.TypeStruct,
+		Value: []thrift.Field{
+			{ID: 1, Type: thrift.TypeI32, Value: int32(0)},
+			{ID: 2, Type: thrift.TypeString, Value: "Invalid paidReactionType in reactionType"},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newReactionTestClientWithResponse(t, TalkPath, "react", reply, nil)
+	err = client.React(123, "616934195205767730", ReactionType{
 		PaidReactionType: &PaidReactionType{
 			ProductID:    "670e0cce840a8236ddd4ee4c",
 			EmojiID:      "211",

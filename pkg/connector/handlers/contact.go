@@ -34,8 +34,8 @@ func (h *Handler) ConvertContact(data line.Message, ghostMXID id.UserID, relates
 	}, nil
 }
 
-// ConvertDeviceContact converts a device/phone contact shared via ORGCONTP metadata
-// (contentType 0 with vCard data) to a Matrix file or notice.
+// ConvertDeviceContact converts a device/phone contact (contentType 13, or
+// contentType 0 with ORGCONTP=CONTACT, carrying vCard data) to a Matrix file or notice.
 func (h *Handler) ConvertDeviceContact(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data line.Message, unwrappedText string, relatesTo *event.RelatesTo) (*bridgev2.ConvertedMessage, error) {
 	displayName := data.ContentMetadata["displayName"]
 	if displayName == "" {

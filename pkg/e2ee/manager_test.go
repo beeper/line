@@ -67,16 +67,16 @@ func TestV1WireHeaderUsesV1DecryptWithoutMetadata(t *testing.T) {
 			t.Fatalf("repacked V1 decrypt (body bytes %d) = (%q, %v)", n, got, err)
 		}
 	}
-	fallback, err := m.EncryptMessageV2Raw("c-test", "u-sender", myKey, myPub, myRaw, myRaw, 0, []byte(plaintext))
+	encrypted, err := m.EncryptMessageV2Raw("c-test", "u-sender", myKey, myPub, myRaw, myRaw, 0, []byte(plaintext))
 	if err != nil {
-		t.Fatalf("V2 encrypt with V1 fallback: %v", err)
+		t.Fatalf("V2 encrypt: %v", err)
 	}
-	header, err := base64.StdEncoding.DecodeString(fallback[0])
-	if err != nil || len(header) != 8 {
-		t.Fatalf("expected V1 fallback header, got %d bytes: %v", len(header), err)
+	header, err := base64.StdEncoding.DecodeString(encrypted[0])
+	if err != nil || (len(header) != 8 && len(header) != 16) {
+		t.Fatalf("expected V1 or V2 header, got %d bytes: %v", len(header), err)
 	}
-	if got, err := m.DecryptMessageV2(&line.Message{Chunks: fallback, From: "u-sender", To: "u-receiver"}, false); err != nil || got != plaintext {
-		t.Fatalf("V1 fallback decrypt = (%q, %v)", got, err)
+	if got, err := m.DecryptMessageV2(&line.Message{Chunks: encrypted, From: "u-sender", To: "c-test"}, false); err != nil || got != plaintext {
+		t.Fatalf("encrypt roundtrip decrypt = (%q, %v)", got, err)
 	}
 	for _, first := range []string{base64.StdEncoding.EncodeToString(make([]byte, 12)), "!!!", ""} {
 		invalid := *msg

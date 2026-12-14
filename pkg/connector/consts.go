@@ -10,6 +10,7 @@ const (
 	OpSendChatRemoved        OperationType = 41
 	OpSendContent            OperationType = 43
 	OpContactUpdate          OperationType = 49
+	OpNotifiedReceivedCall   OperationType = 50
 	OpReadReceipt            OperationType = 55
 	OpNotifiedJoinChat       OperationType = 60
 	OpNotifiedLeaveChat      OperationType = 61
@@ -29,6 +30,8 @@ const (
 )
 
 const OpNotifiedDeleteOtherFromChat OperationType = 133
+
+const OpUpdateProfile OperationType = 1
 
 const OpNotifiedUpdateProfile OperationType = 2
 

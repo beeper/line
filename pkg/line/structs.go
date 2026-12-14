@@ -65,11 +65,15 @@ type Profile struct {
 // that controls whether another LINE client suppresses mobile notifications.
 const SettingsAttributeNotificationDisabledWithSub = 16
 
-// Settings contains the account-level values accepted by
-// TalkService/updateSettingsAttributes2. Pointer fields distinguish explicit
-// zero values from settings that should be omitted from the update.
+const IdentityProviderLINE = 1
+
+// Settings contains the account-level values returned by TalkService/getSettings
+// or accepted by TalkService/updateSettingsAttributes2. Pointer fields distinguish
+// explicit zero values from settings that should be omitted from the update.
 type Settings struct {
-	NotificationDisabledWithSub *bool `json:"notificationDisabledWithSub,omitempty"`
+	NotificationDisabledWithSub *bool  `json:"notificationDisabledWithSub,omitempty"`
+	IdentityProvider            int    `json:"identityProvider,omitempty"`
+	IdentityIdentifier          string `json:"identityIdentifier,omitempty"`
 }
 
 type Operation struct {
@@ -208,6 +212,14 @@ type Contact struct {
 	DisplayNameOverridden string `json:"displayNameOverridden"`
 	StatusMessage         string `json:"statusMessage"`
 	PicturePath           string `json:"picturePath"`
+	Settings              int64  `json:"settings"`
+	HasSettings           bool   `json:"-"`
+}
+
+const ContactSettingNotificationDisabled = 1
+
+func (c Contact) NotificationDisabled() bool {
+	return c.Settings&ContactSettingNotificationDisabled != 0
 }
 
 // EffectiveDisplayName returns the custom name if set, otherwise the original display name.
@@ -282,11 +294,15 @@ type ChatExtra struct {
 }
 
 type GroupExtra struct {
-	CreatorMid       string         `json:"creatorMid"`
-	PreventedMids    FlexibleMidMap `json:"preventedMids"`
-	InvitationTicket string         `json:"invitationTicket"`
-	MemberMids       FlexibleMidMap `json:"memberMids"`
-	InviteeMids      FlexibleMidMap `json:"inviteeMids"`
+	CreatorMid        string         `json:"creatorMid"`
+	PreventedMids     FlexibleMidMap `json:"preventedMids"`
+	PreventedByTicket bool           `json:"preventedJoinByTicket,omitempty"`
+	InvitationTicket  string         `json:"invitationTicket"`
+	MemberMids        FlexibleMidMap `json:"memberMids"`
+	InviteeMids       FlexibleMidMap `json:"inviteeMids"`
+	AddFriendDisabled bool           `json:"addFriendDisabled,omitempty"`
+	TicketDisabled    bool           `json:"ticketDisabled,omitempty"`
+	AutoName          bool           `json:"autoName,omitempty"`
 }
 
 type PeerExtra struct {
@@ -319,6 +335,7 @@ type MessageBox struct {
 	LastSeenMessageID      string            `json:"lastSeenMessageId"`
 	UnreadCount            json.Number       `json:"unreadCount"`
 	LastMessages           []Message         `json:"lastMessages"`
+	LastRemovedMessageID   string            `json:"lastRemovedMessageId"`
 }
 
 type MessageIDWrapper struct {

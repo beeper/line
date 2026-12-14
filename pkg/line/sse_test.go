@@ -104,8 +104,9 @@ func TestListenSSEContextCancellationWithContinuousHeartbeats(t *testing.T) {
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
+		pingFrame := buildPushFrame(pushFramePing, []byte{0, 0, 1})
 		for range 5 {
-			if _, err := io.WriteString(pw, "event: ping\ndata: null\n\n"); err != nil {
+			if _, err := pw.Write(pingFrame); err != nil {
 				return
 			}
 		}
@@ -117,7 +118,7 @@ func TestListenSSEContextCancellationWithContinuousHeartbeats(t *testing.T) {
 	select {
 	case <-heartbeatsWritten:
 	case <-time.After(time.Second):
-		t.Fatal("SSE reader did not consume heartbeat frames")
+		t.Fatal("PUSH reader did not consume heartbeat frames")
 	}
 	cancel(errors.New("receive auth probe due"))
 

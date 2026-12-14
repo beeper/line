@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/beeper/line/pkg/thrift"
 )
 
 type observedOBSRequest struct {
@@ -422,20 +424,29 @@ func TestDownloadAlbumPreviewMatchesLINERequestContract(t *testing.T) {
 	client.HTTPClient = &http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			channelRequests++
-			if req.URL.Path != "/api/talk/thrift/Talk/ChannelService/issueChannelToken" {
+			if req.URL.Path != ChannelPath {
 				t.Fatalf("channel token path = %q", req.URL.Path)
 			}
 			body, err := io.ReadAll(req.Body)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(body) != `["1341209850"]` {
-				t.Fatalf("channel token body = %q", body)
+			method, args, err := thrift.ReadCompactReply(body)
+			if err != nil || method != "issueChannelToken" || args.Str(1) != albumPreviewChannelID {
+				t.Fatalf("channel token request = (%q, %v, %v)", method, args, err)
 			}
-			return obsResponse(
-				http.StatusOK,
-				`{"code":0,"message":"OK","data":{"channelAccessToken":"channel-token","expiration":9999999999999}}`,
-			), nil
+			reply, err := thrift.WriteCompactReply("issueChannelToken", 0, []thrift.Field{{
+				ID:   0,
+				Type: thrift.TypeStruct,
+				Value: []thrift.Field{
+					{ID: 3, Type: thrift.TypeI64, Value: int64(9999999999999)},
+					{ID: 5, Type: thrift.TypeString, Value: "channel-token"},
+				},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return obsResponse(http.StatusOK, string(reply)), nil
 		}),
 	}
 
