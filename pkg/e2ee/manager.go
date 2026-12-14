@@ -51,14 +51,15 @@ type Manager struct {
 	myPublicB64    string
 	ownKeyByExport map[string]int
 	peerPublic     map[int]string // raw key id -> public key b64
+	memberPublic   map[peerKeyRef]string
 	keyByRawID     map[int]int    // raw key id -> runner key id
 	channelByPair  map[string]int // privRaw/peerRaw -> channelId
 	sequence       map[string]int // portal/chat id -> seq
 
 	// groupKeys maps chatMid -> groupKeyId -> e2eeKeyId (unwrapped group private key, runner ID)
 	groupKeys map[string]map[int]int
-	// groupSessionChannels maps chatMid -> groupKeyId -> senderKeyId -> channelId (runner Channel ID)
-	groupSessionChannels map[string]map[int]map[int]int
+	// groupSessionChannels maps chatMid -> groupKeyId -> sender -> channelId (runner Channel ID)
+	groupSessionChannels map[string]map[int]map[peerKeyRef]int
 
 	latestGroupKey map[string]int // chatMid -> latest groupKeyId
 	// groupSpecVersion maps chatMid -> specVersion of the latest group key
@@ -77,6 +78,11 @@ type groupKeyRef struct {
 	groupKeyID int
 }
 
+type peerKeyRef struct {
+	mid      string
+	rawKeyID int
+}
+
 // LTSM's heap is a fixed 16 MiB, so the native objects kept for group chats are bounded.
 const maxGroupNativeObjects = 4096
 
@@ -93,11 +99,12 @@ func NewManagerWithRunner(r *gen.Runner) *Manager {
 		runner:               r,
 		ownKeyByExport:       make(map[string]int),
 		peerPublic:           make(map[int]string),
+		memberPublic:         make(map[peerKeyRef]string),
 		keyByRawID:           make(map[int]int),
 		channelByPair:        make(map[string]int),
 		sequence:             make(map[string]int),
 		groupKeys:            make(map[string]map[int]int),
-		groupSessionChannels: make(map[string]map[int]map[int]int),
+		groupSessionChannels: make(map[string]map[int]map[peerKeyRef]int),
 		latestGroupKey:       make(map[string]int),
 		groupSpecVersion:     make(map[string]int),
 		groupKeyErrors:       make(map[groupKeyRef]error),
@@ -119,6 +126,7 @@ func (m *Manager) Close() {
 	m.myKeyB64, m.myPublicB64 = "", ""
 	m.ownKeyByExport = nil
 	m.peerPublic = nil
+	m.memberPublic = nil
 	m.keyByRawID = nil
 	m.channelByPair = nil
 	m.sequence = nil
@@ -284,7 +292,7 @@ func (m *Manager) InitFromLoginKeyChain(serverPubB64, encryptedKeyChainB64 strin
 		m.RegisterUnwrappedKey(k.RawKeyID, k.KeyID)
 		pub, err := m.runner.KeyGetPublic(k.KeyID)
 		if err == nil {
-			m.RegisterPeerPublicKey(k.RawKeyID, pub)
+			m.RegisterPeerPublicKey("", k.RawKeyID, pub)
 		}
 	}
 	if err := m.LoadMyKey(keys[0].Exported); err != nil {
@@ -565,7 +573,7 @@ func (m *Manager) UnwrapGroupSharedKey(chatMid string, sharedKey *line.E2EEGroup
 	}
 
 	creatorRawKeyID := sharedKey.CreatorKeyID
-	creatorPubKeyB64, ok := m.peerPublic[creatorRawKeyID]
+	creatorPubKeyB64, ok := m.groupMemberPublicLocked(sharedKey.Creator, creatorRawKeyID, false)
 	if !ok {
 		return 0, fmt.Errorf("missing creator public key for %d", creatorRawKeyID)
 	}
@@ -724,8 +732,8 @@ func (m *Manager) WrapGroupKeyForMember(memberPubKeyB64 string, keyID int) (stri
 	return encryptedKey, nil
 }
 
-func (m *Manager) DecryptGroupMessage(msg *line.Message, chatMid string) (string, int, error) {
-	pt, groupKeyID, err := m.decryptGroupMessage(msg, chatMid)
+func (m *Manager) DecryptGroupMessage(msg *line.Message, chatMid string, fromMe bool) (string, int, error) {
+	pt, groupKeyID, err := m.decryptGroupMessage(msg, chatMid, fromMe)
 	if err == nil {
 		if senderKeyID, errDecode := DecodeKeyID(msg.Chunks[len(msg.Chunks)-2]); errDecode == nil {
 			m.mu.Lock()
@@ -774,7 +782,7 @@ func (m *Manager) GroupDecryptHistory(msg *line.Message, chatMid string) (hist G
 	return
 }
 
-func (m *Manager) decryptGroupMessage(msg *line.Message, chatMid string) (string, int, error) {
+func (m *Manager) decryptGroupMessage(msg *line.Message, chatMid string, fromMe bool) (string, int, error) {
 	// Group chunks: [..., groupKeyID(4), ???]
 	// JS: vF365(t, n, r); n=myKeyID, r=groupKeyID.
 	// chunks = [first, body, tag, senderKeyID, groupKeyID]
@@ -816,7 +824,7 @@ func (m *Manager) decryptGroupMessage(msg *line.Message, chatMid string) (string
 	if err != nil {
 		return "", groupKeyID, err
 	}
-	chanID, err := m.ensureGroupChannelLocked(chatMid, groupKeyID, unwrappedKeyID, senderKeyID)
+	chanID, err := m.ensureGroupChannelLocked(chatMid, groupKeyID, unwrappedKeyID, msg.From, senderKeyID, fromMe)
 	if err != nil {
 		return "", groupKeyID, err
 	}
@@ -850,21 +858,22 @@ func (m *Manager) decryptGroupMessage(msg *line.Message, chatMid string) (string
 }
 
 // Callers keep m.mu held while using the channel so an eviction cannot destroy it.
-func (m *Manager) ensureGroupChannelLocked(chatMid string, groupKeyID, unwrappedKeyID, senderKeyID int) (int, error) {
+func (m *Manager) ensureGroupChannelLocked(chatMid string, groupKeyID, unwrappedKeyID int, senderMid string, senderKeyID int, fromMe bool) (int, error) {
 	if err := m.errLocked(); err != nil {
 		return 0, err
 	}
 	if m.groupSessionChannels[chatMid] == nil {
-		m.groupSessionChannels[chatMid] = make(map[int]map[int]int)
+		m.groupSessionChannels[chatMid] = make(map[int]map[peerKeyRef]int)
 	}
 	if m.groupSessionChannels[chatMid][groupKeyID] == nil {
-		m.groupSessionChannels[chatMid][groupKeyID] = make(map[int]int)
+		m.groupSessionChannels[chatMid][groupKeyID] = make(map[peerKeyRef]int)
 	}
-	if id, ok := m.groupSessionChannels[chatMid][groupKeyID][senderKeyID]; ok {
+	sender := peerKeyRef{senderMid, senderKeyID}
+	if id, ok := m.groupSessionChannels[chatMid][groupKeyID][sender]; ok {
 		return id, nil
 	}
 
-	senderPubB64, ok := m.peerPublic[senderKeyID]
+	senderPubB64, ok := m.groupMemberPublicLocked(senderMid, senderKeyID, fromMe)
 	if !ok {
 		return 0, fmt.Errorf("missing public key for sender %d", senderKeyID)
 	}
@@ -874,7 +883,7 @@ func (m *Manager) ensureGroupChannelLocked(chatMid string, groupKeyID, unwrapped
 		return 0, fmt.Errorf("failed to create group channel: %w", err)
 	}
 
-	m.groupSessionChannels[chatMid][groupKeyID][senderKeyID] = chanID
+	m.groupSessionChannels[chatMid][groupKeyID][sender] = chanID
 	m.groupNativeObjects++
 	return chanID, m.evictGroupKeysLocked()
 }
@@ -909,7 +918,7 @@ func (m *Manager) EncryptGroupMessageRaw(chatMid, fromMid string, contentType in
 	}
 	m.touchGroupKeyLocked(groupKeyRef{chatMid, groupKeyID})
 
-	chanID, err := m.ensureGroupChannelLocked(chatMid, groupKeyID, unwrappedKeyID, myKeyID)
+	chanID, err := m.ensureGroupChannelLocked(chatMid, groupKeyID, unwrappedKeyID, fromMid, myKeyID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -982,6 +991,28 @@ func (m *Manager) HasPeerPublicKey(rawKeyID int) bool {
 	return ok
 }
 
+func (m *Manager) HasMemberPublicKey(mid string, rawKeyID int) bool {
+	m.mu.Lock()
+	if err := m.errLocked(); err != nil {
+		m.mu.Unlock()
+		return false
+	}
+	defer m.mu.Unlock()
+	_, ok := m.memberPublic[peerKeyRef{mid, rawKeyID}]
+	return ok
+}
+
+func (m *Manager) groupMemberPublicLocked(mid string, rawKeyID int, fromMe bool) (string, bool) {
+	if pub, ok := m.memberPublic[peerKeyRef{mid, rawKeyID}]; ok {
+		return pub, true
+	}
+	if _, own := m.keyByRawID[rawKeyID]; mid == "" || (fromMe && own) {
+		pub, ok := m.peerPublic[rawKeyID]
+		return pub, ok
+	}
+	return "", false
+}
+
 // IsMyKey returns true if the given raw key ID is one of the user's own
 // device keys — i.e., a private key we have via the shared keychain. Used
 // to detect echoes of messages sent from another of the user's devices,
@@ -997,7 +1028,7 @@ func (m *Manager) IsMyKey(rawKeyID int) bool {
 	return ok
 }
 
-func (m *Manager) RegisterPeerPublicKey(rawKeyID int, pubB64 string) {
+func (m *Manager) RegisterPeerPublicKey(mid string, rawKeyID int, pubB64 string) {
 	normalized, err := gen.NormalizePeerPublicKeyB64(pubB64)
 	if err != nil {
 		return
@@ -1008,7 +1039,12 @@ func (m *Manager) RegisterPeerPublicKey(rawKeyID int, pubB64 string) {
 		return
 	}
 	defer m.mu.Unlock()
-	m.peerPublic[rawKeyID] = normalized
+	if _, own := m.keyByRawID[rawKeyID]; mid == "" || !own {
+		m.peerPublic[rawKeyID] = normalized
+	}
+	if mid != "" {
+		m.memberPublic[peerKeyRef{mid, rawKeyID}] = normalized
+	}
 }
 
 func (m *Manager) RegisterUnwrappedKey(rawKeyID, runnerKeyID int) {

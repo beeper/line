@@ -311,7 +311,7 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 					}
 				}
 
-				pt, keyID, err := lc.E2EE.DecryptGroupMessage(msg, portalIDStr)
+				pt, keyID, err := lc.E2EE.DecryptGroupMessage(msg, portalIDStr, lc.isOwnMid(msg.From))
 				if err == nil {
 					bodyText = pt
 					decryptionFailed = false
@@ -323,7 +323,7 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 							groupDecryptLogContext(lc.UserLogin.Bridge.Log.Warn().Err(errFetch), msg, portalIDStr, opType).
 								Msg("Failed to fetch/unwrap group key")
 							lc.markMissingE2EEKey(context.Background(), errFetch)
-						} else if ptRetry, _, errRetry := lc.E2EE.DecryptGroupMessage(msg, portalIDStr); errRetry == nil {
+						} else if ptRetry, _, errRetry := lc.E2EE.DecryptGroupMessage(msg, portalIDStr, lc.isOwnMid(msg.From)); errRetry == nil {
 							bodyText = ptRetry
 							decryptionFailed = false
 						} else {

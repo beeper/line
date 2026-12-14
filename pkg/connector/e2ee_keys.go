@@ -214,7 +214,7 @@ func (lc *LineClient) ensurePeerKey(ctx context.Context, mid string) (int, strin
 			// TTL expired, re-negotiate below
 		} else if cached.raw != 0 && cached.pub != "" {
 			if lc.E2EE != nil {
-				lc.E2EE.RegisterPeerPublicKey(cached.raw, cached.pub)
+				lc.E2EE.RegisterPeerPublicKey(mid, cached.raw, cached.pub)
 			}
 			return cached.raw, cached.pub, nil
 		}
@@ -241,7 +241,7 @@ func (lc *LineClient) ensurePeerKey(ctx context.Context, mid string) (int, strin
 	lc.peerKeys[mid] = pk
 	lc.cacheMu.Unlock()
 	if lc.E2EE != nil {
-		lc.E2EE.RegisterPeerPublicKey(pk.raw, pk.pub)
+		lc.E2EE.RegisterPeerPublicKey(mid, pk.raw, pk.pub)
 	}
 	return pk.raw, pk.pub, nil
 }
@@ -301,7 +301,7 @@ func (lc *LineClient) ensurePeerKeyByID(ctx context.Context, mid string, keyID i
 	lc.cacheMu.Unlock()
 	if ok && cached.raw == keyID && cached.pub != "" {
 		if lc.E2EE != nil {
-			lc.E2EE.RegisterPeerPublicKey(cached.raw, cached.pub)
+			lc.E2EE.RegisterPeerPublicKey(mid, cached.raw, cached.pub)
 		}
 		return cached.raw, cached.pub, nil
 	}
@@ -329,7 +329,7 @@ func (lc *LineClient) ensurePeerKeyByID(ctx context.Context, mid string, keyID i
 	lc.peerKeys[mid] = pk
 	lc.cacheMu.Unlock()
 	if lc.E2EE != nil {
-		lc.E2EE.RegisterPeerPublicKey(pk.raw, pk.pub)
+		lc.E2EE.RegisterPeerPublicKey(mid, pk.raw, pk.pub)
 	}
 	return pk.raw, pk.pub, nil
 }
@@ -368,10 +368,10 @@ func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Mes
 	// For group messages, chunks are [first, body, tag, senderKeyID, groupKeyID].
 	// We only need the sender's public key to create the decryption channel.
 	if ToType(msg.ToType) == ToRoom || ToType(msg.ToType) == ToGroup {
-		if lc.E2EE.IsMyKey(senderKeyID) {
+		if (msg.From == "" || lc.isOwnMid(msg.From)) && lc.E2EE.IsMyKey(senderKeyID) {
 			return
 		}
-		if lc.E2EE.HasPeerPublicKey(senderKeyID) {
+		if lc.E2EE.HasMemberPublicKey(msg.From, senderKeyID) {
 			return
 		}
 		lc.UserLogin.Bridge.Log.Debug().Int("peer_key_id", senderKeyID).Str("peer_mid", msg.From).Msg("Fetching peer public key for group decrypt")
