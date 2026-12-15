@@ -11,12 +11,21 @@ import (
 )
 
 func TestPrepareLineVideoConvertsWebM(t *testing.T) {
+	testPrepareLineVideoConverts(t, "input.webm", "-c:v", "libvpx-vp9")
+}
+
+// MOV is a container http.DetectContentType can't identify, so the demuxer has to come from ffprobe.
+func TestPrepareLineVideoConvertsMOV(t *testing.T) {
+	testPrepareLineVideoConverts(t, "input.mov", "-c:v", "mpeg4", "-f", "mov")
+}
+
+func testPrepareLineVideoConverts(t *testing.T, name string, encodeArgs ...string) {
 	if !mauffmpeg.Supported() || !mauffmpeg.ProbeSupported() {
 		t.Skip("ffmpeg not installed")
 	}
-	input := filepath.Join(t.TempDir(), "input.webm")
-	err := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1",
-		"-c:v", "libvpx-vp9", input).Run()
+	input := filepath.Join(t.TempDir(), name)
+	args := append([]string{"-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1"}, encodeArgs...)
+	err := exec.Command("ffmpeg", append(args, input)...).Run()
 	if err != nil {
 		t.Skipf("failed to generate test video: %v", err)
 	}
