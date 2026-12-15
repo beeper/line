@@ -574,7 +574,7 @@ func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([
 	}
 	ctx, cancel := context.WithTimeout(ctx, maxLineVideoConvertTime)
 	defer cancel()
-	probed, hasVideo, playable, probedMS := probeLineVideo(ctx, data)
+	probed, hasVideo, playable, probedMS, formatName := probeLineVideo(ctx, data)
 	if probed && !hasVideo {
 		return nil, 0, fmt.Errorf("%w: no video stream", errSendVideoAsFile)
 	}
@@ -592,16 +592,24 @@ func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([
 	if len(data) > maxLineVideoConvertSize || !mauffmpeg.Supported() {
 		return nil, 0, fmt.Errorf("%w: not converting %d byte %s", errSendVideoAsFile, len(data), mimeType)
 	}
-	converted, err := mauffmpeg.ConvertBytes(ctx, data, ".mp4", []string{"-threads", "2"}, []string{
+	// ffprobe's detected format covers containers that content sniffing can't identify (mov, 3gp, mpegts, flv).
+	demuxer, _, _ := strings.Cut(formatName, ",")
+	if demuxer == "" {
+		demuxer = mauffmpeg.DemuxerFromMime(mimeType)
+	}
+	if demuxer == "" {
+		return nil, 0, fmt.Errorf("%w: no demuxer for %s", errSendVideoAsFile, mimeType)
+	}
+	converted, err := mauffmpeg.ConvertBytes(ctx, data, ".mp4", []string{"-threads", "2", "-f", demuxer}, []string{
 		"-pix_fmt", "yuv420p", "-c:v", "h264", "-preset", "veryfast", "-b:v", "2M", "-c:a", "aac", "-threads", "2",
 		"-movflags", "+faststart", "-filter:v",
 		"scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease,crop='floor(in_w/2)*2:floor(in_h/2)*2'",
-	}, "") // An empty mime keeps the input path from colliding with the .mp4 output.
+	}, "") // An empty mime keeps the input path from colliding with the .mp4 output, -f is passed explicitly instead.
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: converting %s to mp4: %w", errSendVideoAsFile, mimeType, err)
 	}
 	if durationMS <= 0 {
-		_, _, _, durationMS = probeLineVideo(ctx, converted)
+		_, _, _, durationMS, _ = probeLineVideo(ctx, converted)
 		if int64(durationMS) > maxLineVideoDuration.Milliseconds() {
 			return nil, 0, fmt.Errorf("%w: duration exceeds %s", errSendVideoAsFile, maxLineVideoDuration)
 		}
@@ -609,23 +617,23 @@ func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([
 	return converted, durationMS, nil
 }
 
-// probeLineVideo reports whether ffprobe read the file, whether it has a video stream, whether LINE can play it as is, and its duration in milliseconds.
-func probeLineVideo(ctx context.Context, data []byte) (bool, bool, bool, int) {
+// probeLineVideo reports whether ffprobe read the file, whether it has a video stream, whether LINE can play it as is, its duration in milliseconds, and the ffprobe format name.
+func probeLineVideo(ctx context.Context, data []byte) (bool, bool, bool, int, string) {
 	if !mauffmpeg.ProbeSupported() {
-		return false, false, false, 0
+		return false, false, false, 0, ""
 	}
-	file, err := os.CreateTemp("", "line-video-probe-*")
+	dir, cleanup, err := mauffmpeg.CreateTempDirFunc(ctx, "line-video-probe")
 	if err != nil {
-		return false, false, false, 0
+		return false, false, false, 0, ""
 	}
-	defer os.Remove(file.Name())
-	_, err = file.Write(data)
-	if closeErr := file.Close(); err != nil || closeErr != nil {
-		return false, false, false, 0
+	defer cleanup()
+	inputPath := filepath.Join(dir, "input")
+	if err = os.WriteFile(inputPath, data, 0o640); err != nil {
+		return false, false, false, 0, ""
 	}
-	probe, err := mauffmpeg.Probe(ctx, file.Name())
+	probe, err := mauffmpeg.Probe(ctx, inputPath)
 	if err != nil || probe.Format == nil {
-		return false, false, false, 0
+		return false, false, false, 0, ""
 	}
 	var durationMS int
 	if seconds := probe.Format.Duration; seconds > maxLineVideoDuration.Seconds() {
@@ -647,5 +655,5 @@ func probeLineVideo(ctx context.Context, data []byte) (bool, bool, bool, int) {
 			playable = playable && (stream.CodecName == "aac" || stream.CodecName == "mp3")
 		}
 	}
-	return true, hasVideo, playable && hasVideo, durationMS
+	return true, hasVideo, playable && hasVideo, durationMS, probe.Format.FormatName
 }
