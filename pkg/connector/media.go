@@ -25,8 +25,7 @@ import (
 	"strings"
 	"time"
 
-	ffmpeg "github.com/u2takey/ffmpeg-go"
-	mauffmpeg "go.mau.fi/util/ffmpeg"
+	"go.mau.fi/util/ffmpeg"
 	"golang.org/x/crypto/hkdf"
 	"golang.org/x/image/draw"
 	"maunium.net/go/mautrix/event"
@@ -99,10 +98,10 @@ func prepareLineImage(ctx context.Context, data []byte, fileName string) ([]byte
 func reencodeImage(ctx context.Context, data []byte) ([]byte, string, error) {
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		if !mauffmpeg.Supported() {
+		if !ffmpeg.Supported() {
 			return nil, "", err
 		}
-		data, err = mauffmpeg.ConvertBytes(ctx, data, ".png",
+		data, err = ffmpeg.ConvertBytes(ctx, data, ".png",
 			[]string{"-max_pixels", fmt.Sprint(maxLineImagePixels)}, []string{"-frames:v", "1"}, http.DetectContentType(data))
 		if err != nil {
 			return nil, "", err
@@ -488,42 +487,15 @@ func isAnimatedGif(data []byte) bool {
 }
 
 // generates the first frame of a video and resizes it to fit within 384x384
-func extractVideoThumbnail(videoData []byte) ([]byte, int, int, error) {
-	tmpVideoFile, err := os.CreateTemp("", "video-*.mp4")
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("failed to create temp video file: %w", err)
+func extractVideoThumbnail(ctx context.Context, videoData []byte) ([]byte, int, int, error) {
+	if !ffmpeg.Supported() {
+		return nil, 0, 0, errors.New("ffmpeg is not available")
 	}
-	defer os.Remove(tmpVideoFile.Name())
-
-	if _, err := tmpVideoFile.Write(videoData); err != nil {
-		return nil, 0, 0, fmt.Errorf("failed to write video data: %w", err)
-	}
-	tmpVideoFile.Close()
-
-	tmpThumbFile, err := os.CreateTemp("", "thumb-*.jpg")
+	thumbData, err := ffmpeg.ConvertBytes(ctx, videoData, ".jpg", []string{}, []string{
+		"-vf", "scale=384:384:force_original_aspect_ratio=decrease", "-frames:v", "1", "-update", "1", "-q:v", "5",
+	}, "video/mp4")
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("failed to create temp thumb file: %w", err)
-	}
-	defer os.Remove(tmpThumbFile.Name())
-	tmpThumbFile.Close()
-
-	err = ffmpeg.Input(tmpVideoFile.Name()).
-		Filter("scale", ffmpeg.Args{"384:384:force_original_aspect_ratio=decrease"}).
-		Output(tmpThumbFile.Name(), ffmpeg.KwArgs{
-			"vframes": 1,
-			"q:v":     5,
-		}).
-		OverWriteOutput().
-		Silent(true).
-		Run()
-
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("ffmpeg failed: %w", err)
-	}
-
-	thumbData, err := os.ReadFile(tmpThumbFile.Name())
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("failed to read thumbnail: %w", err)
+		return nil, 0, 0, err
 	}
 
 	img, _, err := image.Decode(bytes.NewReader(thumbData))
@@ -589,18 +561,18 @@ func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([
 		return data, durationMS, nil
 	}
 	mimeType := http.DetectContentType(data)
-	if len(data) > maxLineVideoConvertSize || !mauffmpeg.Supported() {
+	if len(data) > maxLineVideoConvertSize || !ffmpeg.Supported() {
 		return nil, 0, fmt.Errorf("%w: not converting %d byte %s", errSendVideoAsFile, len(data), mimeType)
 	}
 	// ffprobe's detected format covers containers that content sniffing can't identify (mov, 3gp, mpegts, flv).
 	demuxer, _, _ := strings.Cut(formatName, ",")
 	if demuxer == "" {
-		demuxer = mauffmpeg.DemuxerFromMime(mimeType)
+		demuxer = ffmpeg.DemuxerFromMime(mimeType)
 	}
 	if demuxer == "" {
 		return nil, 0, fmt.Errorf("%w: no demuxer for %s", errSendVideoAsFile, mimeType)
 	}
-	converted, err := mauffmpeg.ConvertBytes(ctx, data, ".mp4", []string{"-threads", "2", "-f", demuxer}, []string{
+	converted, err := ffmpeg.ConvertBytes(ctx, data, ".mp4", []string{"-threads", "2", "-f", demuxer}, []string{
 		"-pix_fmt", "yuv420p", "-c:v", "h264", "-preset", "veryfast", "-b:v", "2M", "-c:a", "aac", "-threads", "2",
 		"-movflags", "+faststart", "-filter:v",
 		"scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease,crop='floor(in_w/2)*2:floor(in_h/2)*2'",
@@ -619,10 +591,10 @@ func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([
 
 // probeLineVideo reports whether ffprobe read the file, whether it has a video stream, whether LINE can play it as is, its duration in milliseconds, and the ffprobe format name.
 func probeLineVideo(ctx context.Context, data []byte) (bool, bool, bool, int, string) {
-	if !mauffmpeg.ProbeSupported() {
+	if !ffmpeg.ProbeSupported() {
 		return false, false, false, 0, ""
 	}
-	dir, cleanup, err := mauffmpeg.CreateTempDirFunc(ctx, "line-video-probe")
+	dir, cleanup, err := ffmpeg.CreateTempDirFunc(ctx, "line-video-probe")
 	if err != nil {
 		return false, false, false, 0, ""
 	}
@@ -631,7 +603,7 @@ func probeLineVideo(ctx context.Context, data []byte) (bool, bool, bool, int, st
 	if err = os.WriteFile(inputPath, data, 0o640); err != nil {
 		return false, false, false, 0, ""
 	}
-	probe, err := mauffmpeg.Probe(ctx, inputPath)
+	probe, err := ffmpeg.Probe(ctx, inputPath)
 	if err != nil || probe.Format == nil {
 		return false, false, false, 0, ""
 	}
