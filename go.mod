@@ -3,7 +3,6 @@ module github.com/beeper/line
 go 1.27.0
 
 require (
-	github.com/disintegration/imaging v1.6.2
 	github.com/mattn/go-sqlite3 v1.14.53
 	github.com/nyaruka/phonenumbers v1.7.4
 	github.com/rs/zerolog v1.35.1
