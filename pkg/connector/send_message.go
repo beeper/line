@@ -555,7 +555,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			// Plain media: save data for post-send upload
 			plainMediaData = data
 
-			thumbnailData, thumbWidth, thumbHeight, err := extractVideoThumbnail(data)
+			thumbnailData, thumbWidth, thumbHeight, err := extractVideoThumbnail(ctx, data)
 			if err != nil {
 				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to extract video thumbnail, using placeholder")
 				thumbWidth = 384
@@ -583,9 +583,6 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		} else {
 			if isGroup {
 				originalMediaData = data
-				if thumbData, _, _, tErr := extractVideoThumbnail(data); tErr == nil {
-					originalThumbData = thumbData
-				}
 			}
 
 			uploadData, keyMaterialB64, err := lc.encryptVideoData(data)
@@ -615,7 +612,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				}
 			}
 
-			thumbnailData, thumbWidth, thumbHeight, err := extractVideoThumbnail(data)
+			thumbnailData, thumbWidth, thumbHeight, err := extractVideoThumbnail(ctx, data)
 			if err != nil {
 				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to extract video thumbnail, using placeholder")
 				thumbWidth = 384
@@ -624,6 +621,8 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				var thumbBuf bytes.Buffer
 				jpeg.Encode(&thumbBuf, placeholderImg, &jpeg.Options{Quality: 30})
 				thumbnailData = thumbBuf.Bytes()
+			} else if isGroup {
+				originalThumbData = thumbnailData
 			}
 
 			if len(thumbnailData) > 0 {
