@@ -675,7 +675,10 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		if msg.Content.Info != nil {
 			mimeType = msg.Content.Info.MimeType
 		}
-		if !isLineAudioFormat(mimeType) && ffmpeg.Supported() {
+		if !isLineAudioFormat(mimeType) {
+			if !ffmpeg.Supported() {
+				return nil, fmt.Errorf("%w: unsupported audio format %s without ffmpeg", bridgev2.ErrMediaConvertFailed, mimeType)
+			}
 			data, err = ffmpeg.ConvertBytes(ctx, data, ".m4a", []string{}, []string{"-vn", "-c:a", "aac"}, mimeType)
 			if err != nil {
 				return nil, fmt.Errorf("%w audio to m4a: %w", bridgev2.ErrMediaConvertFailed, err)
