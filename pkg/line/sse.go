@@ -255,7 +255,12 @@ func (c *Client) ListenSSE(ctx context.Context, localRev int64, callback func(ev
 	defer stopWriterOnCancel()
 	defer closeWriter()
 
-	resp, err := sseHTTPClient.Do(req)
+	sseClient := *sseHTTPClient
+	if transport, ok := sseClient.Transport.(*http.Transport); ok {
+		sseClient.Transport = transport.Clone()
+	}
+	defer sseClient.CloseIdleConnections()
+	resp, err := sseClient.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr

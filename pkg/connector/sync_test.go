@@ -533,11 +533,11 @@ func TestPollLoopRebuildsSSEClientAfterReconnect(t *testing.T) {
 func TestPollLoopMarksLoggedOutWhenReceiveAuthFails(t *testing.T) {
 	oldGetLastOpRevision := getLastOpRevisionWithClient
 	oldListenSSE := listenSSEWithClient
-	oldGetProfile := getProfileWithToken
+	oldGetProfile := getProfile
 	t.Cleanup(func() {
 		getLastOpRevisionWithClient = oldGetLastOpRevision
 		listenSSEWithClient = oldListenSSE
-		getProfileWithToken = oldGetProfile
+		getProfile = oldGetProfile
 	})
 
 	getLastOpRevisionWithClient = func(context.Context, *line.Client) (int64, error) {
@@ -545,7 +545,8 @@ func TestPollLoopMarksLoggedOutWhenReceiveAuthFails(t *testing.T) {
 	}
 
 	var profileCalls int
-	getProfileWithToken = func(_ context.Context, token string) (*line.Profile, error) {
+	getProfile = func(_ context.Context, client *line.Client) (*line.Profile, error) {
+		token := client.AccessToken
 		profileCalls++
 		if token != "stale" {
 			t.Fatalf("profile token = %q, want stale", token)
@@ -701,12 +702,12 @@ func TestPollLoopReconnectsWhenReceiveIdleProbeSucceeds(t *testing.T) {
 }
 
 func TestReceiveRequestNeedLoginMarksLoggedOutImmediately(t *testing.T) {
-	oldGetProfile := getProfileWithToken
+	oldGetProfile := getProfile
 	t.Cleanup(func() {
-		getProfileWithToken = oldGetProfile
+		getProfile = oldGetProfile
 	})
 
-	getProfileWithToken = func(_ context.Context, token string) (*line.Profile, error) {
+	getProfile = func(context.Context, *line.Client) (*line.Profile, error) {
 		t.Fatal("REQUEST_NEED_LOGIN should be handled without probing profile")
 		return nil, nil
 	}
@@ -726,13 +727,14 @@ func TestReceiveRequestNeedLoginMarksLoggedOutImmediately(t *testing.T) {
 }
 
 func TestReceiveAuthErrorWithValidProfileDoesNotRecover(t *testing.T) {
-	oldGetProfile := getProfileWithToken
+	oldGetProfile := getProfile
 	t.Cleanup(func() {
-		getProfileWithToken = oldGetProfile
+		getProfile = oldGetProfile
 	})
 
 	var profileCalls int
-	getProfileWithToken = func(_ context.Context, token string) (*line.Profile, error) {
+	getProfile = func(_ context.Context, client *line.Client) (*line.Profile, error) {
+		token := client.AccessToken
 		profileCalls++
 		if token != "valid" {
 			t.Fatalf("profile token = %q, want valid", token)
@@ -758,13 +760,14 @@ func TestReceiveAuthErrorWithValidProfileDoesNotRecover(t *testing.T) {
 }
 
 func TestReceiveAuthErrorFromStaleSSEClientReconnectsCurrentToken(t *testing.T) {
-	oldGetProfile := getProfileWithToken
+	oldGetProfile := getProfile
 	t.Cleanup(func() {
-		getProfileWithToken = oldGetProfile
+		getProfile = oldGetProfile
 	})
 
 	var profileCalls int
-	getProfileWithToken = func(_ context.Context, token string) (*line.Profile, error) {
+	getProfile = func(_ context.Context, client *line.Client) (*line.Profile, error) {
+		token := client.AccessToken
 		profileCalls++
 		if token != "current-token" {
 			t.Fatalf("profile token = %q, want current token", token)
@@ -787,12 +790,13 @@ func TestReceiveAuthErrorFromStaleSSEClientReconnectsCurrentToken(t *testing.T) 
 }
 
 func TestReceiveAuthErrorFromStaleSSEClientClassifiesCurrentProbeLogout(t *testing.T) {
-	oldGetProfile := getProfileWithToken
+	oldGetProfile := getProfile
 	t.Cleanup(func() {
-		getProfileWithToken = oldGetProfile
+		getProfile = oldGetProfile
 	})
 
-	getProfileWithToken = func(_ context.Context, token string) (*line.Profile, error) {
+	getProfile = func(_ context.Context, client *line.Client) (*line.Profile, error) {
+		token := client.AccessToken
 		if token != "current-token" {
 			t.Fatalf("profile token = %q, want current token", token)
 		}
@@ -811,13 +815,14 @@ func TestReceiveAuthErrorFromStaleSSEClientClassifiesCurrentProbeLogout(t *testi
 }
 
 func TestReceiveAuthErrorCancellationDuringProfileDoesNotInvalidate(t *testing.T) {
-	oldGetProfile := getProfileWithToken
+	oldGetProfile := getProfile
 	t.Cleanup(func() {
-		getProfileWithToken = oldGetProfile
+		getProfile = oldGetProfile
 	})
 
 	profileStarted := make(chan struct{})
-	getProfileWithToken = func(ctx context.Context, token string) (*line.Profile, error) {
+	getProfile = func(ctx context.Context, client *line.Client) (*line.Profile, error) {
+		token := client.AccessToken
 		if token != "valid" {
 			t.Fatalf("profile token = %q, want valid", token)
 		}

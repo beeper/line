@@ -2402,8 +2402,8 @@ func (lc *LineClient) handleReceiveAuthError(ctx context.Context, failedClient *
 	if profileToken == "" && failedClient != nil {
 		profileToken = failedClient.AccessToken
 	}
-	profileClient := newLineAPIClient(profileToken)
-	_, profileErr := getProfileWithToken(ctx, profileToken)
+	profileClient := lc.newAPIClient(profileToken)
+	_, profileErr := getProfile(ctx, profileClient)
 	if ctx.Err() != nil {
 		return true
 	}

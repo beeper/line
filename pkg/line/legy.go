@@ -189,17 +189,7 @@ func (c *Client) callThrift(
 		}
 	}
 
-	httpClient := c.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: rpcClientTimeout}
-	}
-	if timeoutOverride > 0 {
-		copied := *httpClient
-		copied.Timeout = timeoutOverride
-		httpClient = &copied
-	}
-
-	resp, err := httpClient.Do(req)
+	resp, err := c.rpcHTTPClient(timeoutOverride).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request %s failed: %w", method, err)
 	}
@@ -269,6 +259,19 @@ func decodeThriftException(path, method string, exc thrift.Struct) error {
 		Reason:       exc.Str(2),
 		ParameterMap: exc.StringMap(3),
 	}
+}
+
+func (c *Client) rpcHTTPClient(timeout time.Duration) *http.Client {
+	httpClient := c.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: rpcClientTimeout}
+	}
+	if timeout > 0 {
+		copied := *httpClient
+		copied.Timeout = timeout
+		httpClient = &copied
+	}
+	return httpClient
 }
 
 func (c *Client) callTalk(ctx context.Context, method string, fields ...thrift.Field) (thrift.Struct, error) {
