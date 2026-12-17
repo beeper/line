@@ -410,6 +410,13 @@ func parseLoginErrorDetails(err error) loginErrorDetails {
 			ErrorMessage: qrErr.AlertMessage, ErrorReason: qrErr.Reason,
 		}
 	}
+	var talkErr *line.TalkExceptionError
+	if errors.As(err, &talkErr) {
+		return loginErrorDetails{
+			ErrorName: talkErr.Service, ErrorCode: talkErr.Code, HasErrorCode: true,
+			ErrorReason: talkErr.Reason,
+		}
+	}
 	if apiErrorIndex := strings.Index(msg, "API error "); apiErrorIndex >= 0 {
 		if parsed, scanErr := fmt.Sscanf(msg[apiErrorIndex:], "API error %d:", &details.HTTPStatus); parsed == 1 && scanErr == nil {
 			details.HasHTTPStatus = true
