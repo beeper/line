@@ -77,7 +77,7 @@ func wrapLineLoginError(err error) error {
 	case reason != "":
 		// LINE's own reason strings are short and user-facing, so quote them.
 		mapped = ErrLoginRejected.WithMessage("%s", reason)
-	case details.RawReason != "":
+	case details.RawReason != "" && !line.IsTalkExceptionServerError(err):
 		mapped = ErrLoginRejected
 	}
 	return fmt.Errorf("%w: %w", mapped, err)
