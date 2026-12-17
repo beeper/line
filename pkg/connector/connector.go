@@ -454,8 +454,8 @@ func parseLoginErrorDetails(err error) loginErrorDetails {
 	}
 	if len(payload.Data) > 0 && json.Unmarshal(payload.Data, &responseError) == nil {
 		details.ErrorName = responseError.Name
-		details.ErrorMessage = responseError.Message
-		details.ErrorReason = responseError.Reason
+		details.ErrorMessage = line.SafeLoginReason(responseError.Message)
+		details.ErrorReason = line.SafeLoginReason(responseError.Reason)
 		if responseError.Code != nil {
 			details.ErrorCode = *responseError.Code
 			details.HasErrorCode = true
