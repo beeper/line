@@ -26,7 +26,8 @@ import (
 )
 
 const (
-	loginTooManyAttemptsReason = "Too many login attempts"
+	loginTooManyAttemptsReason   = "Too many login attempts"
+	loginInvalidCredentialReason = "Account ID or password is invalid"
 )
 
 type LineConnector struct {
@@ -374,7 +375,7 @@ func loginErrorInstructions(message string) l10n.Message {
 	if strings.EqualFold(message, loginTooManyAttemptsReason) || isBlockedUserLoginError(message) {
 		return msgStepCredsTooManyAttemptsInstructions.Message()
 	}
-	if strings.EqualFold(message, "Account ID or password is invalid") {
+	if strings.EqualFold(message, loginInvalidCredentialReason) {
 		return msgStepCredsInvalidInstructions.Message()
 	}
 	return msgStepCredsErrorInstructions.Render(l10n.Params{"error": l10n.Unlocalized(message)})
@@ -414,7 +415,7 @@ func parseLoginErrorDetails(err error) loginErrorDetails {
 	if errors.As(err, &talkErr) {
 		return loginErrorDetails{
 			ErrorName: talkErr.Service, ErrorCode: talkErr.Code, HasErrorCode: true,
-			ErrorReason: talkErr.Reason,
+			ErrorReason: line.SafeLoginReason(talkErr.Reason),
 		}
 	}
 	if apiErrorIndex := strings.Index(msg, "API error "); apiErrorIndex >= 0 {
@@ -531,15 +532,17 @@ func loginErrorReason(err error) string {
 	if reason == "" {
 		reason = details.ErrorMessage
 	}
-	if isBlockedUserLoginError(reason) {
+	switch {
+	case isBlockedUserLoginError(reason), line.IsTalkExceptionRateLimited(err):
 		return loginTooManyAttemptsReason
+	case line.IsTalkExceptionInvalidCredential(err):
+		return loginInvalidCredentialReason
 	}
 	return reason
 }
 
 func isBlockedUserLoginError(message string) bool {
-	message = strings.TrimSpace(message)
-	return strings.EqualFold(message, "blocked user") || strings.EqualFold(message, "Authentication fault exceeded")
+	return strings.EqualFold(strings.TrimSpace(message), "blocked user")
 }
 
 func (ll *LineEmailLogin) loginCredentials(ctx context.Context, certificate string) (*line.LoginResult, error) {

@@ -62,11 +62,12 @@ func wrapLineLoginError(err error) error {
 	switch {
 	case errors.Is(err, line.ErrLoginVerificationExpired), line.IsQRLoginPollExpired(err):
 		mapped = ErrLoginVerificationFailed.WithLoginErrorKind(mautrix.LoginErrorKindAbandoned)
-	case isBlockedUserLoginError(reason):
+	case isBlockedUserLoginError(reason), line.IsTalkExceptionRateLimited(err):
 		mapped = ErrLoginTooManyAttempts
 	case details.HTTPStatus == http.StatusTooManyRequests:
 		mapped = ErrLoginTooManyAttempts
-	case (details.HTTPStatus == http.StatusUnauthorized || details.HTTPStatus == http.StatusForbidden) && !errors.As(err, new(*line.QRError)):
+	case (details.HTTPStatus == http.StatusUnauthorized || details.HTTPStatus == http.StatusForbidden) && !errors.As(err, new(*line.QRError)),
+		line.IsTalkExceptionInvalidCredential(err):
 		mapped = ErrLoginRejected
 	case line.IsQRLoginPollRejected(err):
 		mapped = ErrLoginVerificationFailed.WithLoginErrorKind(mautrix.LoginErrorKindAbandoned)

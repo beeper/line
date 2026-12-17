@@ -252,6 +252,7 @@ const (
 	talkExceptionNotAuthorizedSession = 14
 	talkExceptionSystemError          = 15
 	talkExceptionNotAuthenticated     = 17
+	talkExceptionInvalidCredential    = 18
 	talkExceptionInternalError        = 20
 	talkExceptionMaintenanceError     = 33
 
@@ -289,8 +290,8 @@ func loginPollingFailure(httpStatus int, body []byte) error {
 	if decodeErr == nil && response.Code != nil && *response.Code == 10051 && strings.EqualFold(response.Message, "RESPONSE_ERROR") && strings.EqualFold(response.Data.Name, "TalkException") {
 		response.Message = "RESPONSE_ERROR"
 		response.Data.Name = "TalkException"
-		response.Data.Message = safeLoginPollingReason(response.Data.Message)
-		response.Data.Reason = safeLoginPollingReason(response.Data.Reason)
+		response.Data.Message = SafeLoginReason(response.Data.Message)
+		response.Data.Reason = SafeLoginReason(response.Data.Reason)
 		if sanitized, err := json.Marshal(response); err == nil {
 			details = string(sanitized)
 		}
@@ -301,7 +302,7 @@ func loginPollingFailure(httpStatus int, body []byte) error {
 	return fmt.Errorf("LF1 polling failed: %s", details)
 }
 
-func safeLoginPollingReason(reason string) string {
+func SafeLoginReason(reason string) string {
 	// Arbitrary provider text can echo secrets, so retain only fixed rejection messages.
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "authentication failed":
@@ -352,6 +353,11 @@ func IsE2EEReceiverKeyRejected(err error) bool {
 func IsTalkExceptionRateLimited(err error) bool {
 	talk, ok := parseTalkException(err)
 	return ok && talk.Code == talkExceptionExcessiveAccess
+}
+
+func IsTalkExceptionInvalidCredential(err error) bool {
+	talk, ok := parseTalkException(err)
+	return ok && talk.Code == talkExceptionInvalidCredential
 }
 
 // IsTalkExceptionServerError returns true when a TalkException reports that
