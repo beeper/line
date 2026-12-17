@@ -264,7 +264,7 @@ func decodeThriftException(path, method string, exc thrift.Struct) error {
 func (c *Client) rpcHTTPClient(timeout time.Duration) *http.Client {
 	httpClient := c.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: rpcClientTimeout}
+		httpClient = NewHTTPClient()
 	}
 	if timeout > 0 {
 		copied := *httpClient

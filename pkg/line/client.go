@@ -96,7 +96,7 @@ func NewHTTPClient() *http.Client {
 func NewClient(token string) *Client {
 	return &Client{
 		Device:        DefaultDevice,
-		HTTPClient:    &http.Client{Timeout: rpcClientTimeout},
+		HTTPClient:    NewHTTPClient(),
 		OBSClient:     &http.Client{},
 		AccessToken:   token,
 		OBSTokenCache: &OBSTokenCache{},

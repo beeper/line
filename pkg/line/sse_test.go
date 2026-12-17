@@ -11,21 +11,23 @@ import (
 )
 
 func TestListenSSENonOKIncludesResponseBody(t *testing.T) {
-	oldClient := sseHTTPClient
+	oldNewClient := newSSEHTTPClient
 	t.Cleanup(func() {
-		sseHTTPClient = oldClient
+		newSSEHTTPClient = oldNewClient
 	})
 
-	sseHTTPClient = &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusUnauthorized,
-				Header:     make(http.Header),
-				Body: io.NopCloser(strings.NewReader(
-					`{"code":10051,"message":"RESPONSE_ERROR","data":{"name":"TalkException","code":8,"reason":"V3_TOKEN_CLIENT_LOGGED_OUT"}}`,
-				)),
-			}, nil
-		}),
+	newSSEHTTPClient = func() *http.Client {
+		return &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     make(http.Header),
+					Body: io.NopCloser(strings.NewReader(
+						`{"code":10051,"message":"RESPONSE_ERROR","data":{"name":"TalkException","code":8,"reason":"V3_TOKEN_CLIENT_LOGGED_OUT"}}`,
+					)),
+				}, nil
+			}),
+		}
 	}
 
 	err := NewClient("stale-token").ListenSSE(context.Background(), 0, func(event, data string) {})
@@ -41,10 +43,10 @@ func TestListenSSENonOKIncludesResponseBody(t *testing.T) {
 }
 
 func TestListenSSEIdleTimeout(t *testing.T) {
-	oldClient := sseHTTPClient
+	oldNewClient := newSSEHTTPClient
 	oldTimeout := sseIdleTimeout
 	t.Cleanup(func() {
-		sseHTTPClient = oldClient
+		newSSEHTTPClient = oldNewClient
 		sseIdleTimeout = oldTimeout
 	})
 
@@ -54,14 +56,16 @@ func TestListenSSEIdleTimeout(t *testing.T) {
 		_ = pw.Close()
 	})
 
-	sseHTTPClient = &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     make(http.Header),
-				Body:       pr,
-			}, nil
-		}),
+	newSSEHTTPClient = func() *http.Client {
+		return &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       pr,
+				}, nil
+			}),
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -74,23 +78,25 @@ func TestListenSSEIdleTimeout(t *testing.T) {
 }
 
 func TestListenSSEContextCancellationWithContinuousHeartbeats(t *testing.T) {
-	oldClient := sseHTTPClient
+	oldNewClient := newSSEHTTPClient
 	oldTimeout := sseIdleTimeout
 	t.Cleanup(func() {
-		sseHTTPClient = oldClient
+		newSSEHTTPClient = oldNewClient
 		sseIdleTimeout = oldTimeout
 	})
 
 	sseIdleTimeout = time.Second
 	pr, pw := io.Pipe()
-	sseHTTPClient = &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     make(http.Header),
-				Body:       pr,
-			}, nil
-		}),
+	newSSEHTTPClient = func() *http.Client {
+		return &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       pr,
+				}, nil
+			}),
+		}
 	}
 
 	ctx, cancel := context.WithCancelCause(context.Background())
