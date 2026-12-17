@@ -69,7 +69,7 @@ func wrapLineLoginError(err error) error {
 		mapped = ErrLoginVerificationFailed.WithLoginErrorKind(mautrix.LoginErrorKindAbandoned)
 	case isBlockedUserLoginError(reason):
 		mapped = ErrLoginTooManyAttempts
-	case details.HTTPStatus == http.StatusTooManyRequests:
+	case details.HTTPStatus == http.StatusTooManyRequests || line.HTTPStatusCode(err) == http.StatusTooManyRequests:
 		mapped = ErrLoginTooManyAttempts
 	case (details.HTTPStatus == http.StatusUnauthorized || details.HTTPStatus == http.StatusForbidden) && !errors.As(err, new(*line.QRError)):
 		mapped = ErrLoginRejected
