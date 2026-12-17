@@ -1261,6 +1261,9 @@ func (lc *LineClient) Disconnect() {
 		lc.E2EE.Close()
 	}
 	lc.recoverMu.Unlock()
+	if lc.legyHTTP != nil {
+		lc.legyHTTP.CloseIdleConnections()
+	}
 }
 
 func (lc *LineClient) IsLoggedIn() bool { return lc.hasAccessToken() }

@@ -1090,6 +1090,7 @@ func (ll *LineEmailLogin) Cancel() {
 	if attempt != nil {
 		attempt.Close()
 	}
+	ll.legyHTTP().CloseIdleConnections()
 	if qrLogin != nil {
 		if email := qrLogin.emailLogin(); email != nil {
 			email.Cancel()
