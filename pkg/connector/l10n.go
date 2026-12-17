@@ -26,6 +26,7 @@ var (
 	msgErrorNoStoredCredentials = L.Define("login.error.no_stored_credentials", "No stored LINE credentials are available. Please enter your LINE email and password to reconnect.")
 	msgErrorCredentialsRequired = L.Define("login.error.credentials_required", "Email and password are required")
 	msgErrorRejected            = L.Define("login.error.rejected", "LINE rejected the sign-in. Please check your email and password and try again.")
+	msgErrorUnreachable         = L.Define("login.error.unreachable", "LINE isn't responding right now. Please try again in a few minutes.")
 
 	msgStepCredsQRRevokedInstructions = L.Define("login.step.enter_creds.qr_revoked.instructions", "LINE signed this QR login out right away. Log in with your LINE email and password instead.")
 

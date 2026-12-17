@@ -44,6 +44,11 @@ var (
 		Err:        genericLoginFailureReason,
 		StatusCode: http.StatusUnauthorized,
 	}
+	ErrLoginUnreachable = bridgev2.RespError{
+		ErrCode:    "DEV.HIGHEST.LINE.UNREACHABLE",
+		Err:        msgErrorUnreachable.Message().Text,
+		StatusCode: http.StatusInternalServerError,
+	}
 	ErrLoginUnknown = bridgev2.RespError(mautrix.MUnknown.WithMessage("Internal error logging in to LINE"))
 )
 
@@ -64,7 +69,7 @@ func wrapLineLoginError(err error) error {
 		mapped = ErrLoginVerificationFailed.WithLoginErrorKind(mautrix.LoginErrorKindAbandoned)
 	case isBlockedUserLoginError(reason):
 		mapped = ErrLoginTooManyAttempts
-	case details.HTTPStatus == http.StatusTooManyRequests:
+	case details.HTTPStatus == http.StatusTooManyRequests || line.HTTPStatusCode(err) == http.StatusTooManyRequests:
 		mapped = ErrLoginTooManyAttempts
 	case (details.HTTPStatus == http.StatusUnauthorized || details.HTTPStatus == http.StatusForbidden) && !errors.As(err, new(*line.QRError)):
 		mapped = ErrLoginRejected
@@ -73,11 +78,17 @@ func wrapLineLoginError(err error) error {
 		if reason != "" {
 			mapped = mapped.WithMessage("%s", reason)
 		}
+	case isLineUnreachable(err):
+		mapped = ErrLoginUnreachable
 	case reason != "":
 		// LINE's own reason strings are short and user-facing, so quote them.
 		mapped = ErrLoginRejected.WithMessage("%s", reason)
 	}
 	return fmt.Errorf("%w: %w", mapped, err)
+}
+
+func isLineUnreachable(err error) bool {
+	return !errors.Is(err, context.Canceled) && (errors.Is(err, context.DeadlineExceeded) || isTransientLineError(err) || line.IsTalkExceptionServerError(err))
 }
 
 // wrapLineRespError translates an error from a LINE call made for a provisioning
