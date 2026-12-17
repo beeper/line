@@ -17,10 +17,12 @@ import (
 	"github.com/beeper/line/pkg/thrift"
 )
 
-var sseHTTPClient = &http.Client{
-	Transport: &http.Transport{
-		ForceAttemptHTTP2: true,
-	},
+var newSSEHTTPClient = func() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			ForceAttemptHTTP2: true,
+		},
+	}
 }
 
 var ErrSSEIdleTimeout = errors.New("SSE idle timeout")
@@ -255,7 +257,9 @@ func (c *Client) ListenSSE(ctx context.Context, localRev int64, callback func(ev
 	defer stopWriterOnCancel()
 	defer closeWriter()
 
-	resp, err := sseHTTPClient.Do(req)
+	sseClient := newSSEHTTPClient()
+	defer sseClient.CloseIdleConnections()
+	resp, err := sseClient.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr

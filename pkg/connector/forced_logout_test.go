@@ -165,16 +165,17 @@ func TestInvalidSenderKeyReconnectPersistsFullVerification(t *testing.T) {
 }
 
 func TestEnsureValidTokenReturnsLoggedOutWithoutRelogin(t *testing.T) {
-	oldGetProfile := getProfileWithToken
+	oldGetProfile := getProfile
 	oldLogin := loginWithCredentials
 	t.Cleanup(func() {
-		getProfileWithToken = oldGetProfile
+		getProfile = oldGetProfile
 		loginWithCredentials = oldLogin
 	})
 
 	var profileCalls int
 	var loginCalls int
-	getProfileWithToken = func(_ context.Context, token string) (*line.Profile, error) {
+	getProfile = func(_ context.Context, client *line.Client) (*line.Profile, error) {
+		token := client.AccessToken
 		profileCalls++
 		if token != "expired" {
 			t.Fatalf("profile token = %q, want expired", token)
@@ -200,10 +201,10 @@ func TestEnsureValidTokenReturnsLoggedOutWithoutRelogin(t *testing.T) {
 }
 
 func TestEnsureValidTokenDoesNotReloginAfterLoggedOutRefresh(t *testing.T) {
-	oldGetProfile := getProfileWithToken
+	oldGetProfile := getProfile
 	oldRecover := recoverLineToken
 	t.Cleanup(func() {
-		getProfileWithToken = oldGetProfile
+		getProfile = oldGetProfile
 		recoverLineToken = oldRecover
 	})
 
@@ -213,7 +214,8 @@ func TestEnsureValidTokenDoesNotReloginAfterLoggedOutRefresh(t *testing.T) {
 			Bridge: &bridgev2.Bridge{Log: zerolog.New(io.Discard)},
 		},
 	}
-	getProfileWithToken = func(_ context.Context, token string) (*line.Profile, error) {
+	getProfile = func(_ context.Context, client *line.Client) (*line.Profile, error) {
+		token := client.AccessToken
 		if token != "expired" {
 			t.Fatalf("profile token = %q, want expired", token)
 		}
@@ -236,10 +238,10 @@ func TestEnsureValidTokenDoesNotReloginAfterLoggedOutRefresh(t *testing.T) {
 }
 
 func TestForcedLogoutWinsOverEnsureValidTokenRefresh(t *testing.T) {
-	oldGetProfile := getProfileWithToken
+	oldGetProfile := getProfile
 	oldRecover := recoverLineToken
 	t.Cleanup(func() {
-		getProfileWithToken = oldGetProfile
+		getProfile = oldGetProfile
 		recoverLineToken = oldRecover
 	})
 
@@ -252,7 +254,8 @@ func TestForcedLogoutWinsOverEnsureValidTokenRefresh(t *testing.T) {
 	refreshStarted := make(chan struct{})
 	allowRefresh := make(chan struct{})
 	ensureDone := make(chan error, 1)
-	getProfileWithToken = func(_ context.Context, token string) (*line.Profile, error) {
+	getProfile = func(_ context.Context, client *line.Client) (*line.Profile, error) {
+		token := client.AccessToken
 		if token == "recovered-token" {
 			return &line.Profile{}, nil
 		}

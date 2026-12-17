@@ -42,6 +42,14 @@ const lineMissingE2EEKeyMessage = "LINE encryption keys are unavailable. Reconne
 var newLineAPIClient = line.NewClient
 var newE2EEManager = e2ee.NewManager
 
+func newLineAPIClientWithHTTP(token string, httpClient *http.Client) *line.Client {
+	client := newLineAPIClient(token)
+	if httpClient != nil {
+		client.HTTPClient = httpClient
+	}
+	return client
+}
+
 func defaultLoginWithCredentials(email, password, certificate string) (*line.LoginResult, error) {
 	return newLineAPIClient("").Login(email, password, certificate)
 }
@@ -52,15 +60,15 @@ func validLoginProducer(res *line.LoginResult) bool {
 	return res != nil && (res.Attempt != nil || reflect.ValueOf(loginWithCredentials).Pointer() != reflect.ValueOf(defaultLoginWithCredentials).Pointer())
 }
 
-func loginWithCredentialsContext(ctx context.Context, email, password, certificate string) (*line.LoginResult, error) {
+func loginWithCredentialsContext(ctx context.Context, httpClient *http.Client, email, password, certificate string) (*line.LoginResult, error) {
 	if reflect.ValueOf(loginWithCredentials).Pointer() != reflect.ValueOf(defaultLoginWithCredentials).Pointer() {
 		return loginWithCredentials(email, password, certificate)
 	}
-	return newLineAPIClient("").LoginContext(ctx, email, password, certificate)
+	return newLineAPIClientWithHTTP("", httpClient).LoginContext(ctx, email, password, certificate)
 }
 
-var getProfileWithToken = func(ctx context.Context, token string) (*line.Profile, error) {
-	return newLineAPIClient(token).GetProfileContext(ctx)
+var getProfile = func(ctx context.Context, client *line.Client) (*line.Profile, error) {
+	return client.GetProfileContext(ctx)
 }
 
 type LineClient struct {
@@ -76,6 +84,7 @@ type LineClient struct {
 	RefreshToken string
 	Mid          string
 	HTTPClient   *http.Client
+	legyHTTP     *http.Client
 	E2EE         *e2ee.Manager
 	noE2EE       atomic.Bool
 	peerKeys     map[string]peerKeyInfo
@@ -265,9 +274,13 @@ func (lc *LineClient) newClient() *line.Client {
 }
 
 func (lc *LineClient) newClientWithToken(token string) *line.Client {
-	client := newLineAPIClient(token)
+	client := lc.newAPIClient(token)
 	client.OBSTokenCache = &lc.obsTokenCache
 	return client
+}
+
+func (lc *LineClient) newAPIClient(token string) *line.Client {
+	return newLineAPIClientWithHTTP(token, lc.legyHTTP)
 }
 
 func (lc *LineClient) verifyNoE2EE(client *line.Client) error {
@@ -367,7 +380,7 @@ func (lc *LineClient) refreshAndSave(ctx context.Context) error {
 		return fmt.Errorf("no refresh token available")
 	}
 
-	client := newLineAPIClient(accessToken)
+	client := lc.newAPIClient(accessToken)
 	res, err := client.RefreshAccessToken(refreshToken)
 	if err != nil {
 		return fmt.Errorf("failed to refresh token: %w", err)
@@ -972,9 +985,9 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 	return true
 }
 
-func verifyReloginProfile(ctx context.Context, accessToken string) (*line.Profile, error) {
+func (lc *LineClient) verifyReloginProfile(ctx context.Context, accessToken string) (*line.Profile, error) {
 	for attempt := 1; ; attempt++ {
-		profile, err := newLineAPIClient(accessToken).GetProfileContext(ctx)
+		profile, err := lc.newAPIClient(accessToken).GetProfileContext(ctx)
 		if err == nil || attempt >= 3 || !isTransientLineError(err) {
 			return profile, err
 		}
@@ -1007,7 +1020,7 @@ func (lc *LineClient) tryLogin(ctx context.Context) error {
 		Str("email", email).
 		Bool("has_certificate", certificate != "").
 		Msg("Attempting to login with email/password...")
-	res, err := loginWithCredentialsContext(ctx, email, password, certificate)
+	res, err := loginWithCredentialsContext(ctx, lc.legyHTTP, email, password, certificate)
 	if res != nil {
 		defer res.Attempt.Close()
 	}
@@ -1041,7 +1054,7 @@ func (lc *LineClient) tryLogin(ctx context.Context) error {
 		}
 
 		lc.UserLogin.Bridge.Log.Info().Msg("Waiting for PIN verification on mobile device...")
-		waitClient := newLineAPIClient("")
+		waitClient := lc.newAPIClient("")
 		waitClient.LoginAttempt = res.Attempt
 		waitRes, err := waitClient.WaitForLogin(res.Verifier, res.NoE2EE)
 		if err != nil {
@@ -1070,7 +1083,7 @@ func (lc *LineClient) tryLogin(ctx context.Context) error {
 		return errLineClientSuperseded
 	}
 	if res.Attempt != nil {
-		profile, err := verifyReloginProfile(ctx, accessToken)
+		profile, err := lc.verifyReloginProfile(ctx, accessToken)
 		if err != nil {
 			return fmt.Errorf("verify re-login account: %w", err)
 		}
@@ -1101,7 +1114,7 @@ func (lc *LineClient) tryLogin(ctx context.Context) error {
 	if res.Certificate != "" {
 		staged.Certificate = res.Certificate
 	}
-	mgr, exported, keyErr := exportLoginE2EEKeys(res, newLineAPIClient(accessToken))
+	mgr, exported, keyErr := exportLoginE2EEKeys(res, lc.newAPIClient(accessToken))
 	if mgr != nil {
 		defer mgr.Close()
 		if res.Mid != "" && res.Mid == string(lc.UserLogin.ID) {
@@ -1220,7 +1233,7 @@ func (lc *LineClient) ensureValidToken(ctx context.Context) error {
 		isAuthError: lc.isTokenError,
 		beforeCall:  func() error { return lc.checkLineCall(ctx) },
 		call: func(client *line.Client) (*line.Profile, error) {
-			return getProfileWithToken(ctx, client.AccessToken)
+			return getProfile(ctx, client)
 		},
 	})
 	return err
@@ -1248,6 +1261,9 @@ func (lc *LineClient) Disconnect() {
 		lc.E2EE.Close()
 	}
 	lc.recoverMu.Unlock()
+	if lc.legyHTTP != nil {
+		lc.legyHTTP.CloseIdleConnections()
+	}
 }
 
 func (lc *LineClient) IsLoggedIn() bool { return lc.hasAccessToken() }

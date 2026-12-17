@@ -161,7 +161,7 @@ func (lc *LineClient) recoverClientAfterAuthError(ctx context.Context, failedCli
 			// Refresh/re-login errors come from the token that was current when
 			// recovery started. Classify them with the same source-aware path in
 			// case another serialized recovery rotated that token first.
-			return lc.recoverClientAfterAuthError(ctx, newLineAPIClient(recoveryToken), errRecover)
+			return lc.recoverClientAfterAuthError(ctx, lc.newAPIClient(recoveryToken), errRecover)
 		}
 		return nil, errRecover
 	}

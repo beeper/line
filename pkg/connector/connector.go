@@ -166,6 +166,7 @@ func (lc *LineConnector) LoadUserLogin(ctx context.Context, login *bridgev2.User
 		RefreshToken:       meta.RefreshToken,
 		Mid:                meta.Mid,
 		HTTPClient:         &http.Client{Timeout: 10 * time.Second},
+		legyHTTP:           line.NewHTTPClient(),
 		sessionInvalidated: meta.SessionInvalidated,
 	}
 	client.noE2EE.Store(meta.NoE2EE)
@@ -224,6 +225,16 @@ type LineEmailLogin struct {
 	canceled      bool
 	mu            sync.Mutex
 	finalizeMu    *sync.Mutex
+
+	httpOnce sync.Once
+	http     *http.Client
+}
+
+func (ll *LineEmailLogin) legyHTTP() *http.Client {
+	ll.httpOnce.Do(func() {
+		ll.http = line.NewHTTPClient()
+	})
+	return ll.http
 }
 
 var _ bridgev2.LoginProcessUserInput = (*LineEmailLogin)(nil)
@@ -552,7 +563,7 @@ func (ll *LineEmailLogin) loginCredentials(ctx context.Context, certificate stri
 	ll.mu.Unlock()
 	stop := context.AfterFunc(ctx, attemptCancel)
 	defer stop()
-	res, err := loginWithCredentialsContext(attemptCtx, ll.Email, ll.Password, certificate)
+	res, err := loginWithCredentialsContext(attemptCtx, ll.legyHTTP(), ll.Email, ll.Password, certificate)
 	ll.mu.Lock()
 	defer ll.mu.Unlock()
 	if ll.canceled || ctx.Err() != nil || attemptCtx.Err() != nil || ll.attemptCtx != attemptCtx {
@@ -660,7 +671,7 @@ func (ll *LineEmailLogin) handleLoginResponse(ctx context.Context, res *line.Log
 			pollCtx = ctx
 		}
 		go func() {
-			client := newLineAPIClient("")
+			client := newLineAPIClientWithHTTP("", ll.legyHTTP())
 			client.LoginAttempt = attempt
 			result, err := client.WaitForLogin(verifier, noE2EE)
 			if pollCtx.Err() != nil {
@@ -758,7 +769,7 @@ func (ll *LineEmailLogin) finishLogin(ctx context.Context, res *line.LoginResult
 		return nil, fmt.Errorf("missing access token in login result")
 	}
 
-	client := newLineAPIClient(token)
+	client := newLineAPIClientWithHTTP(token, ll.legyHTTP())
 	client.LoginAttempt = res.Attempt
 	profile, err := client.GetProfileContext(ctx)
 	if err != nil {
@@ -845,6 +856,7 @@ func (ll *LineEmailLogin) finishLogin(ctx context.Context, res *line.LoginResult
 				RefreshToken: refreshToken,
 				Mid:          mid,
 				HTTPClient:   &http.Client{Timeout: 10 * time.Second},
+				legyHTTP:     ll.legyHTTP(),
 			}
 			newClient.noE2EE.Store(meta.NoE2EE)
 			login.Client = newClient
@@ -1078,6 +1090,7 @@ func (ll *LineEmailLogin) Cancel() {
 	if attempt != nil {
 		attempt.Close()
 	}
+	ll.legyHTTP().CloseIdleConnections()
 	if qrLogin != nil {
 		if email := qrLogin.emailLogin(); email != nil {
 			email.Cancel()

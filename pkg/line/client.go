@@ -89,10 +89,14 @@ type cachedChannelAccessToken struct {
 	expiresAt time.Time
 }
 
+func NewHTTPClient() *http.Client {
+	return &http.Client{Timeout: rpcClientTimeout, Transport: http.DefaultTransport.(*http.Transport).Clone()}
+}
+
 func NewClient(token string) *Client {
 	return &Client{
 		Device:        DefaultDevice,
-		HTTPClient:    &http.Client{Timeout: rpcClientTimeout},
+		HTTPClient:    NewHTTPClient(),
 		OBSClient:     &http.Client{},
 		AccessToken:   token,
 		OBSTokenCache: &OBSTokenCache{},
@@ -224,7 +228,7 @@ func (c *Client) waitForLoginJQ(verifier string) (*LoginResult, error) {
 	req.Header.Set("x-line-access", verifier)
 	req.Header.Set("x-lst", "180000")
 
-	pollClient := &http.Client{Timeout: 200 * time.Second}
+	pollClient := c.rpcHTTPClient(200 * time.Second)
 	resp, err := pollClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -275,7 +279,7 @@ func (c *Client) waitForLoginLF1(verifier string) (*LoginResult, error) {
 	req.Header.Set("x-line-access", verifier)
 	req.Header.Set("x-lst", "110000")
 
-	pollClient := &http.Client{Timeout: 120 * time.Second}
+	pollClient := c.rpcHTTPClient(120 * time.Second)
 	resp, err := pollClient.Do(req)
 	if err != nil {
 		return nil, err
