@@ -538,7 +538,8 @@ func loginErrorReason(err error) string {
 }
 
 func isBlockedUserLoginError(message string) bool {
-	return strings.EqualFold(strings.TrimSpace(message), "blocked user")
+	message = strings.TrimSpace(message)
+	return strings.EqualFold(message, "blocked user") || strings.EqualFold(message, "Authentication fault exceeded")
 }
 
 func (ll *LineEmailLogin) loginCredentials(ctx context.Context, certificate string) (*line.LoginResult, error) {
