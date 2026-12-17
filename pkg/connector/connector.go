@@ -327,10 +327,14 @@ func (ll *LineEmailLogin) SubmitUserInput(ctx context.Context, input map[string]
 }
 
 func (ll *LineEmailLogin) loginFailureStep(err error) *bridgev2.LoginStep {
-	if reason := loginErrorReason(err); reason != "" {
-		return ll.loginErrorStep(reason)
-	} else if isLineUnreachable(err) {
+	reason := loginErrorReason(err)
+	switch {
+	case reason == loginTooManyAttemptsReason, line.HTTPStatusCode(err) == http.StatusTooManyRequests:
+		return ll.loginErrorStep(loginTooManyAttemptsReason)
+	case isLineUnreachable(err):
 		return ll.loginLocalErrorStep(msgErrorUnreachable.Message())
+	case reason != "":
+		return ll.loginErrorStep(reason)
 	}
 	return ll.loginLocalErrorStep(msgErrorRejected.Message())
 }
@@ -525,7 +529,7 @@ func loginErrorReason(err error) string {
 	if reason == "" {
 		reason = details.ErrorMessage
 	}
-	if isBlockedUserLoginError(reason) || details.HTTPStatus == http.StatusTooManyRequests {
+	if isBlockedUserLoginError(reason) {
 		return loginTooManyAttemptsReason
 	}
 	return reason

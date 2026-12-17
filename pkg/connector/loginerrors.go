@@ -88,7 +88,7 @@ func wrapLineLoginError(err error) error {
 }
 
 func isLineUnreachable(err error) bool {
-	return !errors.Is(err, context.Canceled) && (errors.Is(err, context.DeadlineExceeded) || isTransientLineError(err))
+	return !errors.Is(err, context.Canceled) && (errors.Is(err, context.DeadlineExceeded) || isTransientLineError(err) || line.IsTalkExceptionServerError(err))
 }
 
 // wrapLineRespError translates an error from a LINE call made for a provisioning
