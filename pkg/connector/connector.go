@@ -293,6 +293,9 @@ func (ll *LineEmailLogin) StartWithOverride(ctx context.Context, override *bridg
 		ll.logLoginFailure(err, "reconnect")
 		reason := loginErrorReason(err)
 		if reason == "" {
+			if isLineUnreachable(err) {
+				return ll.loginLocalErrorStep(msgErrorUnreachable.Message()), nil
+			}
 			return ll.loginLocalErrorStep(msgErrorRejected.Message()), nil
 		}
 		return ll.loginErrorStep(reason), nil
@@ -326,6 +329,9 @@ func (ll *LineEmailLogin) SubmitUserInput(ctx context.Context, input map[string]
 		ll.logLoginFailure(err, "credentials")
 		reason := loginErrorReason(err)
 		if reason == "" {
+			if isLineUnreachable(err) {
+				return ll.loginLocalErrorStep(msgErrorUnreachable.Message()), nil
+			}
 			return ll.loginLocalErrorStep(msgErrorRejected.Message()), nil
 		}
 		return ll.loginErrorStep(reason), nil
