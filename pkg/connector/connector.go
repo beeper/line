@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,7 +27,8 @@ import (
 )
 
 const (
-	loginTooManyAttemptsReason = "Too many login attempts"
+	loginTooManyAttemptsReason   = "Too many login attempts"
+	loginInvalidCredentialReason = "Account ID or password is invalid"
 )
 
 type LineConnector struct {
@@ -390,7 +392,7 @@ func loginErrorInstructions(message string) l10n.Message {
 	if strings.EqualFold(message, loginTooManyAttemptsReason) || isBlockedUserLoginError(message) {
 		return msgStepCredsTooManyAttemptsInstructions.Message()
 	}
-	if strings.EqualFold(message, "Account ID or password is invalid") {
+	if strings.EqualFold(message, loginInvalidCredentialReason) {
 		return msgStepCredsInvalidInstructions.Message()
 	}
 	return msgStepCredsErrorInstructions.Render(l10n.Params{"error": l10n.Unlocalized(message)})
@@ -404,6 +406,7 @@ type loginErrorDetails struct {
 	ErrorCode         int
 	ErrorMessage      string
 	ErrorReason       string
+	RawReason         string
 	HasHTTPStatus     bool
 	HasResponseCode   bool
 	HasErrorCode      bool
@@ -423,7 +426,14 @@ func parseLoginErrorDetails(err error) loginErrorDetails {
 			HTTPStatus: qrErr.HTTPStatus, HasHTTPStatus: true,
 			ResponseCode: qrErr.Code, HasResponseCode: true, HasResponseFields: true,
 			ErrorName: qrErr.Name, ErrorCode: qrErr.ExceptionCode, HasErrorCode: qrErr.Name != "" || qrErr.ExceptionCode != 0,
-			ErrorMessage: qrErr.AlertMessage, ErrorReason: qrErr.Reason,
+			ErrorMessage: qrErr.AlertMessage, ErrorReason: qrErr.Reason, RawReason: cmp.Or(qrErr.Reason, qrErr.AlertMessage),
+		}
+	}
+	var talkErr *line.TalkExceptionError
+	if errors.As(err, &talkErr) {
+		return loginErrorDetails{
+			ErrorName: talkErr.Service, ErrorCode: talkErr.Code, HasErrorCode: true,
+			ErrorReason: line.SafeLoginReason(talkErr.Reason), RawReason: talkErr.Reason,
 		}
 	}
 	if apiErrorIndex := strings.Index(msg, "API error "); apiErrorIndex >= 0 {
@@ -462,8 +472,9 @@ func parseLoginErrorDetails(err error) loginErrorDetails {
 	}
 	if len(payload.Data) > 0 && json.Unmarshal(payload.Data, &responseError) == nil {
 		details.ErrorName = responseError.Name
-		details.ErrorMessage = responseError.Message
-		details.ErrorReason = responseError.Reason
+		details.ErrorMessage = line.SafeLoginReason(responseError.Message)
+		details.ErrorReason = line.SafeLoginReason(responseError.Reason)
+		details.RawReason = cmp.Or(responseError.Reason, responseError.Message)
 		if responseError.Code != nil {
 			details.ErrorCode = *responseError.Code
 			details.HasErrorCode = true
@@ -540,8 +551,11 @@ func loginErrorReason(err error) string {
 	if reason == "" {
 		reason = details.ErrorMessage
 	}
-	if isBlockedUserLoginError(reason) {
+	switch {
+	case isBlockedUserLoginError(details.RawReason), line.IsTalkExceptionRateLimited(err):
 		return loginTooManyAttemptsReason
+	case line.IsTalkExceptionInvalidCredential(err):
+		return loginInvalidCredentialReason
 	}
 	return reason
 }

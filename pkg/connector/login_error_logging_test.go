@@ -60,7 +60,7 @@ func TestSubmitUserInputLogsStructuredLoginErrorWithoutCredentials(t *testing.T)
 		"line_response_message": "RESPONSE_ERROR",
 		"line_error_name":       "TalkException",
 		"line_error_code":       float64(35),
-		"line_error_message":    "Blocked user",
+		"line_error_message":    "blocked user",
 		"line_error_reason":     "blocked user",
 	}
 	for key, want := range wantFields {

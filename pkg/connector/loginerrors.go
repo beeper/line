@@ -67,11 +67,12 @@ func wrapLineLoginError(err error) error {
 	switch {
 	case errors.Is(err, line.ErrLoginVerificationExpired), line.IsQRLoginPollExpired(err):
 		mapped = ErrLoginVerificationFailed.WithLoginErrorKind(mautrix.LoginErrorKindAbandoned)
-	case isBlockedUserLoginError(reason):
+	case isBlockedUserLoginError(details.RawReason), line.IsTalkExceptionRateLimited(err):
 		mapped = ErrLoginTooManyAttempts
 	case details.HTTPStatus == http.StatusTooManyRequests || line.HTTPStatusCode(err) == http.StatusTooManyRequests:
 		mapped = ErrLoginTooManyAttempts
-	case (details.HTTPStatus == http.StatusUnauthorized || details.HTTPStatus == http.StatusForbidden) && !errors.As(err, new(*line.QRError)):
+	case (details.HTTPStatus == http.StatusUnauthorized || details.HTTPStatus == http.StatusForbidden) && !errors.As(err, new(*line.QRError)),
+		line.IsTalkExceptionInvalidCredential(err):
 		mapped = ErrLoginRejected
 	case line.IsQRLoginPollRejected(err):
 		mapped = ErrLoginVerificationFailed.WithLoginErrorKind(mautrix.LoginErrorKindAbandoned)
@@ -83,6 +84,8 @@ func wrapLineLoginError(err error) error {
 	case reason != "":
 		// LINE's own reason strings are short and user-facing, so quote them.
 		mapped = ErrLoginRejected.WithMessage("%s", reason)
+	case details.RawReason != "" && !line.IsTalkExceptionServerError(err):
+		mapped = ErrLoginRejected
 	}
 	return fmt.Errorf("%w: %w", mapped, err)
 }
