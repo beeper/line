@@ -62,7 +62,7 @@ func wrapLineLoginError(err error) error {
 	switch {
 	case errors.Is(err, line.ErrLoginVerificationExpired), line.IsQRLoginPollExpired(err):
 		mapped = ErrLoginVerificationFailed.WithLoginErrorKind(mautrix.LoginErrorKindAbandoned)
-	case isBlockedUserLoginError(reason), line.IsTalkExceptionRateLimited(err):
+	case isBlockedUserLoginError(details.RawReason), line.IsTalkExceptionRateLimited(err):
 		mapped = ErrLoginTooManyAttempts
 	case details.HTTPStatus == http.StatusTooManyRequests:
 		mapped = ErrLoginTooManyAttempts
@@ -74,9 +74,12 @@ func wrapLineLoginError(err error) error {
 		if reason != "" {
 			mapped = mapped.WithMessage("%s", reason)
 		}
-	case reason != "":
-		// LINE's own reason strings are short and user-facing, so quote them.
-		mapped = ErrLoginRejected.WithMessage("%s", reason)
+	case details.RawReason != "":
+		mapped = ErrLoginRejected
+		if reason != "" {
+			// LINE's own reason strings are short and user-facing, so quote them.
+			mapped = mapped.WithMessage("%s", reason)
+		}
 	}
 	return fmt.Errorf("%w: %w", mapped, err)
 }

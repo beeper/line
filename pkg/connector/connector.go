@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -389,6 +390,7 @@ type loginErrorDetails struct {
 	ErrorCode         int
 	ErrorMessage      string
 	ErrorReason       string
+	RawReason         string
 	HasHTTPStatus     bool
 	HasResponseCode   bool
 	HasErrorCode      bool
@@ -408,14 +410,14 @@ func parseLoginErrorDetails(err error) loginErrorDetails {
 			HTTPStatus: qrErr.HTTPStatus, HasHTTPStatus: true,
 			ResponseCode: qrErr.Code, HasResponseCode: true, HasResponseFields: true,
 			ErrorName: qrErr.Name, ErrorCode: qrErr.ExceptionCode, HasErrorCode: qrErr.Name != "" || qrErr.ExceptionCode != 0,
-			ErrorMessage: qrErr.AlertMessage, ErrorReason: qrErr.Reason,
+			ErrorMessage: qrErr.AlertMessage, ErrorReason: qrErr.Reason, RawReason: cmp.Or(qrErr.Reason, qrErr.AlertMessage),
 		}
 	}
 	var talkErr *line.TalkExceptionError
 	if errors.As(err, &talkErr) {
 		return loginErrorDetails{
 			ErrorName: talkErr.Service, ErrorCode: talkErr.Code, HasErrorCode: true,
-			ErrorReason: line.SafeLoginReason(talkErr.Reason),
+			ErrorReason: line.SafeLoginReason(talkErr.Reason), RawReason: talkErr.Reason,
 		}
 	}
 	if apiErrorIndex := strings.Index(msg, "API error "); apiErrorIndex >= 0 {
@@ -456,6 +458,7 @@ func parseLoginErrorDetails(err error) loginErrorDetails {
 		details.ErrorName = responseError.Name
 		details.ErrorMessage = line.SafeLoginReason(responseError.Message)
 		details.ErrorReason = line.SafeLoginReason(responseError.Reason)
+		details.RawReason = cmp.Or(responseError.Reason, responseError.Message)
 		if responseError.Code != nil {
 			details.ErrorCode = *responseError.Code
 			details.HasErrorCode = true
@@ -533,7 +536,7 @@ func loginErrorReason(err error) string {
 		reason = details.ErrorMessage
 	}
 	switch {
-	case isBlockedUserLoginError(reason), line.IsTalkExceptionRateLimited(err):
+	case isBlockedUserLoginError(details.RawReason), line.IsTalkExceptionRateLimited(err):
 		return loginTooManyAttemptsReason
 	case line.IsTalkExceptionInvalidCredential(err):
 		return loginInvalidCredentialReason
