@@ -74,12 +74,11 @@ func wrapLineLoginError(err error) error {
 		if reason != "" {
 			mapped = mapped.WithMessage("%s", reason)
 		}
+	case reason != "":
+		// LINE's own reason strings are short and user-facing, so quote them.
+		mapped = ErrLoginRejected.WithMessage("%s", reason)
 	case details.RawReason != "":
 		mapped = ErrLoginRejected
-		if reason != "" {
-			// LINE's own reason strings are short and user-facing, so quote them.
-			mapped = mapped.WithMessage("%s", reason)
-		}
 	}
 	return fmt.Errorf("%w: %w", mapped, err)
 }
