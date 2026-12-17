@@ -291,14 +291,7 @@ func (ll *LineEmailLogin) StartWithOverride(ctx context.Context, override *bridg
 	res, err := ll.loginCredentials(ctx, ll.Certificate)
 	if err != nil {
 		ll.logLoginFailure(err, "reconnect")
-		reason := loginErrorReason(err)
-		if reason == "" {
-			if isLineUnreachable(err) {
-				return ll.loginLocalErrorStep(msgErrorUnreachable.Message()), nil
-			}
-			return ll.loginLocalErrorStep(msgErrorRejected.Message()), nil
-		}
-		return ll.loginErrorStep(reason), nil
+		return ll.loginFailureStep(err), nil
 	}
 	return ll.handleLoginResponse(ctx, res)
 }
@@ -327,17 +320,19 @@ func (ll *LineEmailLogin) SubmitUserInput(ctx context.Context, input map[string]
 	res, err := ll.loginCredentials(ctx, "")
 	if err != nil {
 		ll.logLoginFailure(err, "credentials")
-		reason := loginErrorReason(err)
-		if reason == "" {
-			if isLineUnreachable(err) {
-				return ll.loginLocalErrorStep(msgErrorUnreachable.Message()), nil
-			}
-			return ll.loginLocalErrorStep(msgErrorRejected.Message()), nil
-		}
-		return ll.loginErrorStep(reason), nil
+		return ll.loginFailureStep(err), nil
 	}
 
 	return ll.handleLoginResponse(ctx, res)
+}
+
+func (ll *LineEmailLogin) loginFailureStep(err error) *bridgev2.LoginStep {
+	if reason := loginErrorReason(err); reason != "" {
+		return ll.loginErrorStep(reason)
+	} else if isLineUnreachable(err) {
+		return ll.loginLocalErrorStep(msgErrorUnreachable.Message())
+	}
+	return ll.loginLocalErrorStep(msgErrorRejected.Message())
 }
 
 func (ll *LineEmailLogin) loginErrorStep(message string) *bridgev2.LoginStep {
@@ -530,7 +525,7 @@ func loginErrorReason(err error) string {
 	if reason == "" {
 		reason = details.ErrorMessage
 	}
-	if isBlockedUserLoginError(reason) {
+	if isBlockedUserLoginError(reason) || details.HTTPStatus == http.StatusTooManyRequests {
 		return loginTooManyAttemptsReason
 	}
 	return reason

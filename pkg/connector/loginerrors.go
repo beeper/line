@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 
 	"maunium.net/go/mautrix"
@@ -48,7 +47,7 @@ var (
 	ErrLoginUnreachable = bridgev2.RespError{
 		ErrCode:    "DEV.HIGHEST.LINE.UNREACHABLE",
 		Err:        msgErrorUnreachable.Message().Text,
-		StatusCode: http.StatusBadGateway,
+		StatusCode: http.StatusInternalServerError,
 	}
 	ErrLoginUnknown = bridgev2.RespError(mautrix.MUnknown.WithMessage("Internal error logging in to LINE"))
 )
@@ -89,8 +88,7 @@ func wrapLineLoginError(err error) error {
 }
 
 func isLineUnreachable(err error) bool {
-	var netErr net.Error
-	return !errors.Is(err, context.Canceled) && (errors.Is(err, context.DeadlineExceeded) || errors.As(err, &netErr))
+	return !errors.Is(err, context.Canceled) && (errors.Is(err, context.DeadlineExceeded) || isTransientLineError(err))
 }
 
 // wrapLineRespError translates an error from a LINE call made for a provisioning
