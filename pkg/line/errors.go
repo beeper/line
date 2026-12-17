@@ -296,7 +296,7 @@ func loginPollingFailure(httpStatus int, body []byte) error {
 		}
 	}
 	if httpStatus != http.StatusOK {
-		return fmt.Errorf("LF1 polling failed: API error %d: %s", httpStatus, details)
+		return newHTTPError(httpStatus, "LF1 polling failed: API error %d: %s", httpStatus, details)
 	}
 	return fmt.Errorf("LF1 polling failed: %s", details)
 }
