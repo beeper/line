@@ -179,6 +179,11 @@ func encodeExportedKey(version, rawKeyID int, priv, pub []byte) string {
 	return base64.StdEncoding.EncodeToString(buf[:])
 }
 
+func IsValidExportedKey(b64 string) bool {
+	_, err := decodeExportedKey(b64)
+	return err == nil
+}
+
 func decodeExportedKey(b64 string) (*keyEntry, error) {
 	raw, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
