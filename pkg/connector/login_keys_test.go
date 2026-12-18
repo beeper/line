@@ -2,6 +2,8 @@ package connector
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"io"
 	"testing"
@@ -12,7 +14,23 @@ import (
 
 	"github.com/beeper/line/pkg/e2ee"
 	"github.com/beeper/line/pkg/line"
+	"github.com/beeper/line/pkg/ltsm"
 )
+
+func validTestExportedKey(t *testing.T, keyID int) string {
+	t.Helper()
+	priv, pub, err := ltsm.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf [76]byte
+	copy(buf[0:4], "LKEY")
+	binary.BigEndian.PutUint32(buf[4:8], 1)
+	binary.BigEndian.PutUint32(buf[8:12], uint32(keyID))
+	copy(buf[12:44], priv)
+	copy(buf[44:76], pub)
+	return base64.StdEncoding.EncodeToString(buf[:])
+}
 
 func TestSaveLoginE2EEKeyMetadata(t *testing.T) {
 	meta := &UserLoginMetadata{}
@@ -139,7 +157,7 @@ func TestStartWithOverrideKeepsCertificateWithStoredE2EEKeys(t *testing.T) {
 				Email:          "user@example.com",
 				Password:       "password",
 				Certificate:    "stored-certificate",
-				ExportedKeyMap: map[string]string{"5625926": "exported-key"},
+				ExportedKeyMap: map[string]string{"5625926": validTestExportedKey(t, 5625926)},
 			},
 		},
 	}
@@ -186,7 +204,7 @@ func TestStartWithOverrideForcesFullReconnectWhenE2EEKeyMissing(t *testing.T) {
 }
 
 func TestShouldPreserveExistingE2EEKeys(t *testing.T) {
-	existing := &UserLoginMetadata{ExportedKeyMap: map[string]string{"old-key-id": "old-export"}}
+	existing := &UserLoginMetadata{ExportedKeyMap: map[string]string{"5625926": validTestExportedKey(t, 5625926)}}
 	if !shouldPreserveExistingE2EEKeys(false, existing) {
 		t.Fatal("expected existing keys to be preserved when no new keys were exported")
 	}

@@ -289,12 +289,13 @@ func (ll *LineEmailLogin) StartWithOverride(ctx context.Context, override *bridg
 		}
 		return ll.loginLocalErrorStep(msgErrorNoStoredCredentials.Message()), nil
 	}
-	if meta.ForceFullE2EELogin || (!meta.NoE2EE && len(meta.ExportedKeyMap) == 0) {
+	hasUsableKeys := e2ee.HasUsableExportedKeys(meta.ExportedKeyMap)
+	if meta.ForceFullE2EELogin || (!meta.NoE2EE && !hasUsableKeys) {
 		ll.Certificate = ""
 		if override.Bridge != nil {
 			override.Bridge.Log.Info().
 				Bool("missing_e2ee_key", meta.ForceFullE2EELogin).
-				Bool("has_exported_keys", len(meta.ExportedKeyMap) > 0).
+				Bool("has_exported_keys", hasUsableKeys).
 				Msg("Forcing full LINE reconnect to refresh E2EE keys")
 		}
 	}
@@ -838,7 +839,10 @@ func (ll *LineEmailLogin) finishLogin(ctx context.Context, res *line.LoginResult
 	if exportedKeys && sameAccount {
 		meta.ExportedKeyMap = mergeLoginKeyMaps(ll.ExistingMetadata.ExportedKeyMap, meta.ExportedKeyMap)
 	}
-	if !res.NoE2EE && len(meta.ExportedKeyMap) == 0 {
+	if !res.NoE2EE && !e2ee.HasUsableExportedKeys(meta.ExportedKeyMap) {
+		if step, err, retried := ll.retryEmailLoginWithoutCertificate(parentCtx, res); retried {
+			return step, err
+		}
 		return nil, ErrLoginNoKeychain
 	}
 
@@ -1023,12 +1027,42 @@ func (ll *LineEmailLogin) storedE2EEKeysOutdated(client *line.Client, mid string
 	if err != nil || currentKeyID <= 0 {
 		return 0, false
 	}
-	for id := range ll.ExistingMetadata.ExportedKeyMap {
-		if storedKeyID, err := strconv.ParseInt(id, 10, 64); err != nil || storedKeyID >= currentKeyID {
+	for id, exported := range ll.ExistingMetadata.ExportedKeyMap {
+		if !e2ee.IsValidExportedKey(exported) {
+			continue
+		}
+		if storedKeyID, err := strconv.ParseInt(id, 10, 64); err == nil && storedKeyID >= currentKeyID {
 			return 0, false
 		}
 	}
 	return int(currentKeyID), true
+}
+
+func (ll *LineEmailLogin) retryEmailLoginWithoutCertificate(ctx context.Context, res *line.LoginResult) (*bridgev2.LoginStep, error, bool) {
+	if err := ll.admitLogin(ctx, res); err != nil {
+		return nil, err, true
+	}
+	ll.mu.Lock()
+	usingQR := ll.qrLogin != nil
+	usedCertificate := ll.Certificate != ""
+	email, password := ll.Email, ll.Password
+	if !usedCertificate || usingQR || email == "" || password == "" {
+		ll.mu.Unlock()
+		return nil, nil, false
+	}
+	ll.Certificate = ""
+	ll.mu.Unlock()
+
+	if ll.User != nil && ll.User.Bridge != nil {
+		ll.User.Bridge.Log.Warn().Msg("Login: LINE signed in with stored certificate without sending E2EE keychain; retrying without certificate")
+	}
+	retryRes, err := ll.loginCredentials(ctx, "")
+	if err != nil {
+		ll.logLoginFailure(err, "no_keychain_retry")
+		return nil, wrapLineLoginError(err), true
+	}
+	step, err := ll.handleLoginResponse(ctx, retryRes)
+	return step, err, true
 }
 
 func (ll *LineEmailLogin) restartLoginForNewE2EEKey(ctx context.Context, currentKeyID int) (*bridgev2.LoginStep, error) {
@@ -1058,7 +1092,7 @@ func (ll *LineEmailLogin) restartLoginForNewE2EEKey(ctx context.Context, current
 }
 
 func shouldPreserveExistingE2EEKeys(exportedKeys bool, existing *UserLoginMetadata) bool {
-	return !exportedKeys && existing != nil && len(existing.ExportedKeyMap) > 0 && !existing.ForceFullE2EELogin
+	return !exportedKeys && existing != nil && !existing.ForceFullE2EELogin && e2ee.HasUsableExportedKeys(existing.ExportedKeyMap)
 }
 
 func (ll *LineEmailLogin) fetchLoginKeys(res *line.LoginResult, meta *UserLoginMetadata, client *line.Client) (*e2ee.Manager, error) {

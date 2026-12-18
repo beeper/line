@@ -265,6 +265,22 @@ func (m *Manager) LoadMyKeyFromSecureData(data map[string]any) error {
 	return m.errLocked()
 }
 
+func IsValidExportedKey(b64 string) bool {
+	return gen.IsValidExportedKey(b64)
+}
+
+func HasUsableExportedKeys(exported map[string]string) bool {
+	for id, b64 := range exported {
+		if _, err := strconv.Atoi(id); err != nil {
+			continue
+		}
+		if gen.IsValidExportedKey(b64) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) LoadMyKeyFromExportedMap(exported map[string]string) error {
 	if len(exported) == 0 {
 		return fmt.Errorf("no exported keys provided")

@@ -37,9 +37,10 @@ func TestInvalidSenderKeyReconnectPersistsFullVerification(t *testing.T) {
 			if err := db.User.Insert(ctx, &database.User{MXID: "@test:example.com"}); err != nil {
 				t.Fatal(err)
 			}
+			preservedKey := validTestExportedKey(t, 1)
 			stored := &database.UserLogin{ID: "test", UserMXID: "@test:example.com", Metadata: &UserLoginMetadata{
 				AccessToken: "token", Email: "test@example.com", Password: "password", Certificate: "certificate",
-				ExportedKeyMap: map[string]string{"1": "preserved-key"},
+				ExportedKeyMap: map[string]string{"1": preservedKey},
 			}}
 			if err := db.UserLogin.Insert(ctx, stored); err != nil {
 				t.Fatal(err)
@@ -114,7 +115,7 @@ func TestInvalidSenderKeyReconnectPersistsFullVerification(t *testing.T) {
 			if meta.ForceFullE2EELogin != invalidKey {
 				t.Fatalf("persisted full verification = %v, want %v", meta.ForceFullE2EELogin, invalidKey)
 			}
-			if meta.ExportedKeyMap["1"] != "preserved-key" {
+			if meta.ExportedKeyMap["1"] != preservedKey {
 				t.Fatal("existing key material was erased")
 			}
 			if shouldPreserveExistingE2EEKeys(false, meta) == invalidKey {
@@ -321,7 +322,7 @@ func TestStartWithOverrideUsesStoredCredentials(t *testing.T) {
 				Password:    "stored-password",
 				Certificate: "stored-cert",
 				ExportedKeyMap: map[string]string{
-					"5625926": "exported-key",
+					"5625926": validTestExportedKey(t, 5625926),
 				},
 			},
 		},
