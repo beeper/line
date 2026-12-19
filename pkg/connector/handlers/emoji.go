@@ -82,6 +82,10 @@ func (h *Handler) tryUploadEmoji(ctx context.Context, portal *bridgev2.Portal, i
 		h.Log.Warn().Err(err).Str("product_id", resource.ProductID).Str("sticon_id", resource.SticonID).Msg("Failed to upload emoji to Matrix")
 		return ""
 	}
+	// Legacy EMTVER sticons use numeric product codes that are not shop products.
+	if h.RememberSticon != nil && resource.Format == "" {
+		h.RememberSticon(ctx, string(mxc), resource.ProductID, resource.SticonID)
+	}
 	return string(mxc)
 }
 
