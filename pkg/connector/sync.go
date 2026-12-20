@@ -330,7 +330,7 @@ func (lc *LineClient) fetchSyncMessageBoxes(ctx context.Context, includeDormant 
 		return activeBoxes, messageBoxMap(activeBoxes), true
 	}
 	if activeErr != nil {
-		return allBoxes, nil, true
+		return allBoxes, map[string]line.MessageBox{}, true
 	}
 
 	allMap := messageBoxMap(allBoxes)
@@ -375,10 +375,7 @@ func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []li
 		}
 		delivered := messageIDValue(deliveredID)
 		hasDelivered := delivered != nil && delivered.Sign() > 0
-		isActive := activeBoxes == nil
-		if !isActive {
-			_, isActive = activeBoxes[mid]
-		}
+		_, isActive := activeBoxes[mid]
 		var checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
 		if hasDelivered && backfillEnabled && isActive {
 			checkNeedsBackfill = lc.messageBoxNeedsBackfill(*box.LastDeliveredMessageID)
