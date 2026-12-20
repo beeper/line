@@ -23,7 +23,6 @@ var (
 		"login.step.enter_creds.error.instructions", "Could not log in to LINE: {error}",
 		l10n.WithComment("error is a message explaining the failure: either text returned by LINE or one of the login.error.* messages"),
 	)
-	msgErrorNoStoredCredentials = L.Define("login.error.no_stored_credentials", "No stored LINE credentials are available. Please enter your LINE email and password to reconnect.")
 	msgErrorCredentialsRequired = L.Define("login.error.credentials_required", "Email and password are required")
 	msgErrorRejected            = L.Define("login.error.rejected", "LINE rejected the sign-in. Please check your email and password and try again.")
 	msgErrorUnreachable         = L.Define("login.error.unreachable", "LINE isn't responding right now. Please try again in a few minutes.")
