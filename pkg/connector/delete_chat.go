@@ -172,9 +172,11 @@ func (lc *LineClient) saveMessageBoxRemovals(ctx context.Context, boxes []line.M
 			log.Err(err).Msg("Failed to save deletion of chat removed before sync")
 			continue
 		}
-		log.Info().Msg("Chat was removed on another device before sync")
 		if messageBoxRemoved(box) {
+			log.Info().Msg("Chat was removed on another device before sync")
 			lc.queueExistingPortalDelete(ctx, box.ID)
+		} else {
+			log.Debug().Str("last_delivered", lastDeliveredMessageID(box)).Msg("Saved historical chat removal cutoff")
 		}
 	}
 }

@@ -286,42 +286,86 @@ func (lc *LineClient) syncDMChats(ctx context.Context) {
 }
 
 func (lc *LineClient) syncMessageBoxes(ctx context.Context) ([]line.MessageBox, bool) {
-	boxes, ok := lc.fetchSyncMessageBoxes(ctx)
+	allBoxes, activeMap, ok := lc.fetchSyncMessageBoxes(ctx, true)
 	if !ok {
 		return nil, false
 	}
-	lc.processMessageBoxes(ctx, boxes)
-	return boxes, true
+	lc.processMessageBoxes(ctx, allBoxes, activeMap)
+	return allBoxes, true
 }
 
-func (lc *LineClient) fetchSyncMessageBoxes(ctx context.Context) ([]line.MessageBox, bool) {
+func (lc *LineClient) fetchSyncMessageBoxes(ctx context.Context, includeDormant bool) ([]line.MessageBox, map[string]line.MessageBox, bool) {
 	backfillEnabled := lc.backfillEnabled()
-	opts := line.MessageBoxesOptions{
+	activeOpts := line.MessageBoxesOptions{
 		ActiveOnly:                     true,
 		MessageBoxCountLimit:           messageBoxPageLimit,
 		WithUnreadCount:                backfillEnabled,
 		LastMessagesPerMessageBoxCount: 0,
 	}
-
-	messageBoxes, err := lc.fetchAllMessageBoxes(ctx, opts)
-	if err != nil {
-		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch message boxes for DM sync")
-		return nil, false
+	activeBoxes, activeErr := lc.fetchAllMessageBoxes(ctx, activeOpts)
+	if activeErr != nil {
+		if ctx.Err() != nil || !includeDormant {
+			lc.UserLogin.Bridge.Log.Warn().Err(activeErr).Msg("Failed to fetch message boxes for DM sync")
+			return nil, nil, false
+		}
+		lc.UserLogin.Bridge.Log.Warn().Err(activeErr).Msg("Failed to fetch active message boxes for sync")
 	}
-	return messageBoxes, true
+	if !includeDormant {
+		return activeBoxes, messageBoxMap(activeBoxes), true
+	}
+
+	allOpts := line.MessageBoxesOptions{
+		ActiveOnly:                     false,
+		MessageBoxCountLimit:           messageBoxPageLimit,
+		WithUnreadCount:                backfillEnabled,
+		LastMessagesPerMessageBoxCount: 0,
+	}
+	allBoxes, allErr := lc.fetchAllMessageBoxes(ctx, allOpts)
+	if allErr != nil {
+		if ctx.Err() != nil || activeErr != nil {
+			lc.UserLogin.Bridge.Log.Warn().Err(allErr).Msg("Failed to fetch message boxes for DM sync")
+			return nil, nil, false
+		}
+		lc.UserLogin.Bridge.Log.Warn().Err(allErr).Msg("Failed to fetch all message boxes; falling back to active message boxes")
+		return activeBoxes, messageBoxMap(activeBoxes), true
+	}
+	if activeErr != nil {
+		return allBoxes, map[string]line.MessageBox{}, true
+	}
+
+	allMap := messageBoxMap(allBoxes)
+	for _, box := range activeBoxes {
+		if box.ID == "" {
+			continue
+		}
+		if _, exists := allMap[box.ID]; !exists {
+			allBoxes = append(allBoxes, box)
+			allMap[box.ID] = box
+		}
+	}
+	return allBoxes, messageBoxMap(activeBoxes), true
 }
 
-func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []line.MessageBox) {
+func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []line.MessageBox, activeBoxes map[string]line.MessageBox) {
 	backfillEnabled := lc.backfillEnabled()
 	type dmResync struct {
 		mid                string
+		createPortal       bool
 		checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
 		lastSeen           string
 	}
 	dms := make([]dmResync, 0, len(messageBoxes))
 	dmMIDs := make([]string, 0, len(messageBoxes))
+	seenMIDs := make(map[string]struct{}, len(messageBoxes))
 	for _, box := range messageBoxes {
 		mid := box.ID
+		if mid == "" {
+			continue
+		}
+		if _, dup := seenMIDs[mid]; dup {
+			continue
+		}
+		seenMIDs[mid] = struct{}{}
 		if lc.isUserBlocked(mid) {
 			continue
 		}
@@ -329,8 +373,11 @@ func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []li
 		if (box.LastRemovedMessageID != "" && messageBoxRemoved(box)) || lc.shouldSkipDeletedChat(mid, deliveredID) {
 			continue
 		}
+		delivered := messageIDValue(deliveredID)
+		hasDelivered := delivered != nil && delivered.Sign() > 0
+		_, isActive := activeBoxes[mid]
 		var checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
-		if deliveredID != "" && backfillEnabled {
+		if hasDelivered && backfillEnabled && isActive {
 			checkNeedsBackfill = lc.messageBoxNeedsBackfill(*box.LastDeliveredMessageID)
 		}
 		if isChatMID(mid) {
@@ -346,14 +393,14 @@ func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []li
 			}
 			continue
 		}
-		dms = append(dms, dmResync{mid, checkNeedsBackfill, box.LastSeenMessageID})
+		dms = append(dms, dmResync{mid, hasDelivered, checkNeedsBackfill, box.LastSeenMessageID})
 		dmMIDs = append(dmMIDs, mid)
 	}
 	if err := lc.fetchContacts(ctx, dmMIDs); err != nil {
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch contacts for DM sync")
 	}
 	for _, dm := range dms {
-		lc.queueDMChatResync(ctx, dm.mid, dm.checkNeedsBackfill != nil, backfillEnabled, dm.checkNeedsBackfill)
+		lc.queueDMChatResync(ctx, dm.mid, dm.createPortal, backfillEnabled, dm.checkNeedsBackfill)
 		if dm.checkNeedsBackfill != nil {
 			lc.queueCatchUpReadReceipt(dm.mid, dm.lastSeen)
 		}
@@ -2315,14 +2362,10 @@ func (lc *LineClient) resyncSkippedOperations(ctx context.Context, reason string
 	if lc.backfillEnabled() {
 		// Fetch boxes first so pre-sync removals are recorded before group portals are created,
 		// then queue group portals before catch-up resyncs.
-		boxes, ok := lc.fetchSyncMessageBoxes(ctx)
-		var activeBoxes map[string]line.MessageBox
+		boxes, activeMap, ok := lc.fetchSyncMessageBoxes(ctx, false)
+		lc.syncChatsNow(ctx, activeMap)
 		if ok {
-			activeBoxes = messageBoxMap(boxes)
-		}
-		lc.syncChatsNow(ctx, activeBoxes)
-		if ok {
-			lc.processMessageBoxes(ctx, boxes)
+			lc.processMessageBoxes(ctx, boxes, activeMap)
 			lc.wg.Add(1)
 			go func() {
 				defer lc.wg.Done()
