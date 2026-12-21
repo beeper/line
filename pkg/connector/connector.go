@@ -664,12 +664,19 @@ func (ll *LineEmailLogin) handleLoginResponse(ctx context.Context, res *line.Log
 
 	if (res.Type == 3 || res.Type == 0) && res.Verifier != "" {
 		instructions := msgStepWaitVerificationInstructions.Message()
-		pin := res.Pin
-		if res.PinCode != "" {
-			pin = res.PinCode
+		displayAndWait := &bridgev2.LoginDisplayAndWaitParams{
+			Type: bridgev2.LoginDisplayTypeNothing,
+		}
+		pin := strings.TrimSpace(res.PinCode)
+		if pin == "" {
+			pin = strings.TrimSpace(res.Pin)
 		}
 		if pin != "" {
-			instructions = msgStepWaitVerificationPINInstructions.Render(l10n.Params{"pin": pin})
+			instructions = msgStepQRPINInstructions.Message()
+			displayAndWait = &bridgev2.LoginDisplayAndWaitParams{
+				Type: bridgev2.LoginDisplayTypeCode,
+				Data: pin,
+			}
 		}
 
 		// Start polling in background immediately so it's running while the user enters the PIN
@@ -721,12 +728,10 @@ func (ll *LineEmailLogin) handleLoginResponse(ctx context.Context, res *line.Log
 		ll.mu.Unlock()
 
 		return &bridgev2.LoginStep{
-			Type:         bridgev2.LoginStepTypeDisplayAndWait,
-			StepID:       "dev.highest.matrix.line.wait_verification",
-			Instructions: instructions,
-			DisplayAndWaitParams: &bridgev2.LoginDisplayAndWaitParams{
-				Type: bridgev2.LoginDisplayTypeNothing,
-			},
+			Type:                 bridgev2.LoginStepTypeDisplayAndWait,
+			StepID:               "dev.highest.matrix.line.wait_verification",
+			Instructions:         instructions,
+			DisplayAndWaitParams: displayAndWait,
 		}, nil
 	}
 
