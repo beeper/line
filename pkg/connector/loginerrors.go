@@ -116,6 +116,8 @@ func wrapLineRespError(err error) error {
 		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("LINE is rate limiting requests. Please wait a moment and try again.").WithStatus(http.StatusBadRequest))
 	case errors.Is(err, context.DeadlineExceeded):
 		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("Timed out waiting for LINE"))
+	case line.IsTalkExceptionRateLimited(err):
+		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("LINE is rate limiting requests. Please wait a moment and try again.").WithStatus(http.StatusBadRequest))
 	case line.IsTalkException(err), statusCode >= 400 && statusCode < 500:
 		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("LINE rejected the request"))
 	default:

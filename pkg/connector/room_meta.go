@@ -35,7 +35,7 @@ var (
 
 const (
 	maxLineGroupNameLength = 50
-	maxLineGroupPictureDim = 1280
+	maxLinePictureDim      = 1280
 )
 
 var (
@@ -133,7 +133,7 @@ func (lc *LineClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridgev2.
 	if msg.Content.Info != nil {
 		mimeType = msg.Content.Info.MimeType
 	}
-	jpegData, err := convertGroupPicture(ctx, data, mimeType)
+	jpegData, err := convertLinePicture(ctx, data, mimeType)
 	if err != nil {
 		return false, fmt.Errorf("failed to convert avatar: %w", err)
 	}
@@ -158,9 +158,11 @@ func (lc *LineClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridgev2.
 	return true, nil
 }
 
-func convertGroupPicture(ctx context.Context, data []byte, mimeType string) ([]byte, error) {
+// convertLinePicture turns any image into the JPEG LINE takes for group and
+// profile photos: at most 1280 px on the long side, flattened onto white.
+func convertLinePicture(ctx context.Context, data []byte, mimeType string) ([]byte, error) {
 	if len(data) > lineMediaSizeLimits[event.MsgImage] {
-		return nil, errors.New("group photo exceeds LINE's image size limit")
+		return nil, errors.New("photo exceeds LINE's image size limit")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -191,7 +193,7 @@ func convertGroupPicture(ctx context.Context, data []byte, mimeType string) ([]b
 		}
 	}
 	if !lineImageSizeAllowed(config.Width, config.Height) {
-		return nil, errors.New("group photo has too many pixels")
+		return nil, errors.New("photo has too many pixels")
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, err
@@ -208,11 +210,11 @@ func convertGroupPicture(ctx context.Context, data []byte, mimeType string) ([]b
 	if width <= 0 || height <= 0 {
 		return nil, errors.New("image has no pixels")
 	}
-	if width > maxLineGroupPictureDim || height > maxLineGroupPictureDim {
+	if width > maxLinePictureDim || height > maxLinePictureDim {
 		if width >= height {
-			width, height = maxLineGroupPictureDim, max(1, height*maxLineGroupPictureDim/width)
+			width, height = maxLinePictureDim, max(1, height*maxLinePictureDim/width)
 		} else {
-			width, height = max(1, width*maxLineGroupPictureDim/height), maxLineGroupPictureDim
+			width, height = max(1, width*maxLinePictureDim/height), maxLinePictureDim
 		}
 	}
 	flat := image.NewRGBA(image.Rect(0, 0, width, height))

@@ -389,24 +389,48 @@ func (c *Client) ConfirmE2EELogin(verifier, serverPublicKeyB64, encryptedKeyChai
 	return confirmed, nil
 }
 
+// UploadChatPicture replaces a group's photo. LINE applies the object as soon
+// as OBS stores it; no Talk call follows.
 func (c *Client) UploadChatPicture(ctx context.Context, chatMid string, data []byte, contentType string) error {
+	return c.uploadOBSProfileObject(ctx, "/r/talk/g/"+url.PathEscape(chatMid), map[string]string{
+		"ver":  "2.0",
+		"name": "profile.jpg",
+		"type": "image",
+		"cat":  "original",
+	}, "", data, contentType)
+}
+
+// UploadProfilePicture replaces the logged-in user's own profile picture.
+//
+// Like a group photo it is a single OBS upload, to the "p" (profile) bucket
+// under the user's own MID; LINE applies it and then sends op UPDATE_PROFILE.
+// X-Talk-Meta carries profileContext.storyShare=false so the change is not
+// also posted to the user's story.
+func (c *Client) UploadProfilePicture(ctx context.Context, ownMid string, data []byte, contentType string) error {
+	if ownMid == "" {
+		return errors.New("own MID is unknown")
+	}
+	return c.uploadOBSProfileObject(ctx, "/r/talk/p/"+url.PathEscape(ownMid), map[string]string{
+		"ver":  "2.0",
+		"name": "profile.jpg",
+		"type": "image",
+	}, profilePictureTalkMeta, data, contentType)
+}
+
+// profilePictureTalkMeta is base64({"profileContext":{"storyShare":false}}).
+var profilePictureTalkMeta = base64.StdEncoding.EncodeToString([]byte(`{"profileContext":{"storyShare":false}}`))
+
+func (c *Client) uploadOBSProfileObject(ctx context.Context, path string, obsParams map[string]string, talkMeta string, data []byte, contentType string) error {
 	obsToken, err := c.AcquireEncryptedAccessToken()
 	if err != nil {
 		return fmt.Errorf("failed to acquire OBS token: %w", err)
 	}
 
-	fullURL := fmt.Sprintf("%s/r/talk/g/%s", OBSBaseURL, url.PathEscape(chatMid))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, OBSBaseURL+path, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
 
-	obsParams := map[string]string{
-		"ver":  "2.0",
-		"name": "profile.jpg",
-		"type": "image",
-		"cat":  "original",
-	}
 	obsParamsJSON, _ := json.Marshal(obsParams)
 	obsParamsB64 := base64.StdEncoding.EncodeToString(obsParamsJSON)
 
@@ -420,6 +444,9 @@ func (c *Client) UploadChatPicture(ctx context.Context, chatMid string, data []b
 	req.Header.Set("x-lal", "en_US")
 	req.Header.Set("X-Obs-Params", obsParamsB64)
 	req.Header.Set("x-line-access", obsToken)
+	if talkMeta != "" {
+		req.Header.Set("X-Talk-Meta", talkMeta)
+	}
 
 	resp, err := c.obsHTTPClient().Do(req)
 	if err != nil {
