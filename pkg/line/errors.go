@@ -261,6 +261,7 @@ const (
 	talkExceptionE2EESenderDisabled     = 87
 	talkExceptionE2EEReceiverDisabled   = 88
 	talkExceptionE2EEReceiverNotAllowed = 90
+	talkExceptionE2EERetryPlain         = 98
 )
 
 func loginPollingFailure(httpStatus int, body []byte) error {
@@ -346,6 +347,11 @@ func IsE2EEReceiverKeyRejected(err error) bool {
 		return true
 	}
 	return false
+}
+
+func IsE2EERetryPlain(err error) bool {
+	talk, ok := parseTalkException(err)
+	return ok && talk.Code == talkExceptionE2EERetryPlain
 }
 
 // IsTalkExceptionRateLimited returns true when LINE rejected a Talk API call
