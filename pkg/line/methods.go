@@ -256,7 +256,7 @@ func (c *Client) NegotiateE2EEPublicKey(mid string) (*E2EEPublicKey, error) {
 		key.SpecVersion = specVersion
 	}
 	key.AllowedTypes = allowedTypes
-	key.HasAllowedTypes = true
+	key.HasAllowedTypes = res.Has(1)
 	return key, nil
 }
 
