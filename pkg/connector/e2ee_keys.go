@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/beeper/line/pkg/e2ee"
@@ -199,6 +200,14 @@ func (lc *LineClient) isRetiredOwnKey(keyID int) bool {
 }
 
 func (lc *LineClient) ensurePeerKey(ctx context.Context, mid string) (int, string, error) {
+	pk, err := lc.ensurePeerKeyInfo(ctx, mid)
+	if err != nil {
+		return 0, "", err
+	}
+	return pk.raw, pk.pub, nil
+}
+
+func (lc *LineClient) ensurePeerKeyInfo(ctx context.Context, mid string) (peerKeyInfo, error) {
 	lc.cacheMu.Lock()
 	if lc.peerKeys == nil {
 		lc.peerKeys = make(map[string]peerKeyInfo)
@@ -209,14 +218,14 @@ func (lc *LineClient) ensurePeerKey(ctx context.Context, mid string) (int, strin
 		// Cached as Letter Sealing off — return error unless TTL expired
 		if cached.noE2EE {
 			if time.Since(cached.checkedAt) < noE2EETTL {
-				return 0, "", line.ErrNoUsableE2EEPublicKey
+				return peerKeyInfo{}, line.ErrNoUsableE2EEPublicKey
 			}
 			// TTL expired, re-negotiate below
 		} else if cached.raw != 0 && cached.pub != "" {
 			if lc.E2EE != nil {
 				lc.E2EE.RegisterPeerPublicKey(mid, cached.raw, cached.pub)
 			}
-			return cached.raw, cached.pub, nil
+			return cached, nil
 		}
 	}
 	_, res, err := callLineKeyFetch(lc, ctx, nil, func(client *line.Client) (*line.E2EEPublicKey, error) {
@@ -226,24 +235,57 @@ func (lc *LineClient) ensurePeerKey(ctx context.Context, mid string) (int, strin
 		// Cache negative result so we don't keep hitting the API
 		if line.IsNoUsableE2EEPublicKey(err) {
 			lc.cacheMu.Lock()
+			if lc.peerKeys == nil {
+				lc.peerKeys = make(map[string]peerKeyInfo)
+			}
 			lc.peerKeys[mid] = peerKeyInfo{noE2EE: true, checkedAt: time.Now()}
 			lc.cacheMu.Unlock()
 			lc.UserLogin.Bridge.Log.Info().Str("peer", mid).Msg("Peer has Letter Sealing disabled, will send plain text")
 		}
-		return 0, "", err
+		return peerKeyInfo{}, err
 	}
 	keyID, err := res.KeyID.Int64()
 	if err != nil {
-		return 0, "", err
+		return peerKeyInfo{}, err
 	}
-	pk := peerKeyInfo{raw: int(keyID), pub: res.PublicKey}
+	pk := peerKeyInfo{
+		raw:             int(keyID),
+		pub:             res.PublicKey,
+		specVersion:     res.SpecVersion,
+		allowedTypes:    slices.Clone(res.AllowedTypes),
+		hasAllowedTypes: res.HasAllowedTypes,
+	}
 	lc.cacheMu.Lock()
+	if lc.peerKeys == nil {
+		lc.peerKeys = make(map[string]peerKeyInfo)
+	}
 	lc.peerKeys[mid] = pk
 	lc.cacheMu.Unlock()
 	if lc.E2EE != nil {
 		lc.E2EE.RegisterPeerPublicKey(mid, pk.raw, pk.pub)
 	}
-	return pk.raw, pk.pub, nil
+	lc.UserLogin.Bridge.Log.Debug().
+		Str("peer", mid).
+		Int("peer_key_id", pk.raw).
+		Int("spec_version", pk.specVersion).
+		Ints("allowed_types", pk.allowedTypes).
+		Msg("Negotiated peer E2EE public key")
+	return pk, nil
+}
+
+func (lc *LineClient) clearPeerNoE2EE(mid string) {
+	if mid == "" {
+		return
+	}
+	lc.cacheMu.Lock()
+	cached, ok := lc.peerKeys[mid]
+	if ok && cached.noE2EE {
+		delete(lc.peerKeys, mid)
+		lc.cacheMu.Unlock()
+		lc.UserLogin.Bridge.Log.Info().Str("peer", mid).Msg("Received encrypted message from peer previously cached as noE2EE, invalidating cache")
+		return
+	}
+	lc.cacheMu.Unlock()
 }
 
 // isGroupNoE2EE checks if a group is cached as having no E2EE shared key.
@@ -294,16 +336,16 @@ func (lc *LineClient) autoRegisterGroupKey(ctx context.Context, chatMid string) 
 }
 func (lc *LineClient) ensurePeerKeyByID(ctx context.Context, mid string, keyID int) (int, string, error) {
 	lc.cacheMu.Lock()
-	if lc.peerKeys == nil {
-		lc.peerKeys = make(map[string]peerKeyInfo)
-	}
 	cached, ok := lc.peerKeys[mid]
 	lc.cacheMu.Unlock()
-	if ok && cached.raw == keyID && cached.pub != "" {
+	if ok && !cached.noE2EE && cached.raw == keyID && cached.pub != "" {
 		if lc.E2EE != nil {
 			lc.E2EE.RegisterPeerPublicKey(mid, cached.raw, cached.pub)
 		}
 		return cached.raw, cached.pub, nil
+	}
+	if lc.E2EE != nil && lc.E2EE.HasMemberPublicKey(mid, keyID) {
+		return keyID, "", nil
 	}
 
 	// keyVersion 1
@@ -323,15 +365,10 @@ func (lc *LineClient) ensurePeerKeyByID(ctx context.Context, mid string, keyID i
 		return 0, "", fmt.Errorf("fetched key ID %d does not match requested %d", resKeyID, keyID)
 	}
 
-	pk := peerKeyInfo{raw: int(resKeyID), pub: res.PublicKey}
-	// Cache the fetched key so subsequent lookups reuse it.
-	lc.cacheMu.Lock()
-	lc.peerKeys[mid] = pk
-	lc.cacheMu.Unlock()
 	if lc.E2EE != nil {
-		lc.E2EE.RegisterPeerPublicKey(mid, pk.raw, pk.pub)
+		lc.E2EE.RegisterPeerPublicKey(mid, int(resKeyID), res.PublicKey)
 	}
-	return pk.raw, pk.pub, nil
+	return int(resKeyID), res.PublicKey, nil
 }
 
 func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Message) {
@@ -339,20 +376,7 @@ func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Mes
 		return
 	}
 
-	// If we receive an encrypted message from a peer we cached as noE2EE,
-	// they must have enabled Letter Sealing — invalidate the cache.
-	lc.cacheMu.Lock()
-	if lc.peerKeys != nil {
-		if cached, ok := lc.peerKeys[msg.From]; ok && cached.noE2EE {
-			delete(lc.peerKeys, msg.From)
-			lc.cacheMu.Unlock()
-			lc.UserLogin.Bridge.Log.Info().Str("peer", msg.From).Msg("Received encrypted message from peer previously cached as noE2EE, invalidating cache")
-		} else {
-			lc.cacheMu.Unlock()
-		}
-	} else {
-		lc.cacheMu.Unlock()
-	}
+	lc.clearPeerNoE2EE(msg.From)
 
 	senderKeyID, err1 := e2ee.DecodeKeyID(msg.Chunks[len(msg.Chunks)-2])
 	if err1 != nil {
@@ -396,6 +420,7 @@ func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Mes
 		peerRaw = receiverKeyID
 		peerMid = msg.To
 	}
+	lc.clearPeerNoE2EE(peerMid)
 	if peerRaw == 0 || peerRaw == myRaw {
 		return
 	}

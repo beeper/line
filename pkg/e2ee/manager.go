@@ -330,9 +330,20 @@ func (m *Manager) EncryptMessageV2(chatID, from string, myKeyID int, peerPubKeyB
 // This is required for media messages.
 // Falls back to V1 encryption if V2 fails (some clients like iOS still use V1).
 func (m *Manager) EncryptMessageV2Raw(chatID, from string, myKeyID int, peerPubKeyB64 string, senderKeyID, receiverKeyID, contentType int, payloadJSON []byte) ([]string, error) {
+	return m.EncryptMessageRaw(chatID, from, myKeyID, peerPubKeyB64, senderKeyID, receiverKeyID, contentType, 2, payloadJSON)
+}
+
+func (m *Manager) EncryptMessageRaw(chatID, from string, myKeyID int, peerPubKeyB64 string, senderKeyID, receiverKeyID, contentType, specVersion int, payloadJSON []byte) ([]string, error) {
 	chanID, seq, err := m.ensureChannelForEncrypt(chatID, myKeyID, senderKeyID, receiverKeyID, peerPubKeyB64)
 	if err != nil {
 		return nil, err
+	}
+	switch specVersion {
+	case 1:
+		return m.encryptV1Chunks(chanID, senderKeyID, receiverKeyID, payloadJSON)
+	case 0, 2:
+	default:
+		return nil, fmt.Errorf("unsupported E2EE spec version %d", specVersion)
 	}
 
 	ctB64, err := m.runner.ChannelEncryptV2(chanID, chatID, from, senderKeyID, receiverKeyID, contentType, seq, string(payloadJSON))

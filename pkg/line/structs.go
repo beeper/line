@@ -120,12 +120,15 @@ type Message struct {
 
 // E2EEPublicKey represents the peer key returned by negotiateE2EEPublicKey
 type E2EEPublicKey struct {
-	KeyID        json.Number `json:"keyId"` // raw key id used in sender/receiver chunks
-	PublicKey    string      `json:"publicKey"`
-	E2EEVersion  int         `json:"e2eeVersion"`
-	Expired      bool        `json:"expired"`
-	CreatedTime  json.Number `json:"createdTime"`
-	RenewalCount int         `json:"renewalCount"`
+	KeyID           json.Number `json:"keyId"` // raw key id used in sender/receiver chunks
+	PublicKey       string      `json:"publicKey"`
+	E2EEVersion     int         `json:"e2eeVersion"`
+	SpecVersion     int         `json:"specVersion,omitempty"`
+	AllowedTypes    []int       `json:"allowedTypes,omitempty"`
+	HasAllowedTypes bool        `json:"-"`
+	Expired         bool        `json:"expired"`
+	CreatedTime     json.Number `json:"createdTime"`
+	RenewalCount    int         `json:"renewalCount"`
 }
 
 type RSAKeyInfo struct {
