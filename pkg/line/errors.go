@@ -348,6 +348,21 @@ func IsE2EEReceiverKeyRejected(err error) bool {
 	return false
 }
 
+// IsE2EEUnavailable excludes E2EE_UPDATE_RECEIVER_KEY: a stale key doesn't mean
+// the chat can't use E2EE, so it must not trigger a plaintext fallback.
+func IsE2EEUnavailable(err error) bool {
+	talk, ok := parseTalkException(err)
+	if !ok {
+		return false
+	}
+	switch talk.Code {
+	case talkExceptionE2EEInvalidVersion, talkExceptionE2EESenderDisabled,
+		talkExceptionE2EEReceiverDisabled, talkExceptionE2EEReceiverNotAllowed:
+		return true
+	}
+	return false
+}
+
 // IsTalkExceptionRateLimited returns true when LINE rejected a Talk API call
 // for excessive access.
 func IsTalkExceptionRateLimited(err error) bool {

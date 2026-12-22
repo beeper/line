@@ -290,7 +290,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 	var plainMediaData []byte // raw media data to upload after sending
 	var plainThumbData []byte // raw thumbnail data to upload after sending
 
-	// For group chats, save original data in case E2EE encryption fails and we fall back to plain.
+	// Save original data in case E2EE fails and we fall back to plain.
 	var originalMediaData []byte
 	var originalThumbData []byte
 
@@ -300,6 +300,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 	var rawFileName string
 
 	var location *line.MessageLocation
+	var sticonMetadata map[string]string
 
 	switch effectiveMsgType {
 	case event.CapMsgSticker:
@@ -318,7 +319,6 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		}
 	case event.MsgText:
 		contentType = int(ContentText)
-		var sticonMetadata map[string]string
 		textBody, sticonMetadata, textMentions = outgoingText(ctx, msg.Content, func(mxc id.ContentURIString) *lineSticker {
 			resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
@@ -400,9 +400,8 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			}
 		} else {
 			// E2EE: encrypt, upload to OBS first, send with OID
-			// Save original data for potential group E2EE fallback
+			originalMediaData = data
 			if isGroup {
-				originalMediaData = data
 				if thumbData, _, _, tErr := generateThumbnail(data); tErr == nil {
 					originalThumbData = thumbData
 				}
@@ -502,9 +501,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				Int("original_size", len(data)).
 				Msg("Prepared plain file message")
 		} else {
-			if isGroup {
-				originalMediaData = data
-			}
+			originalMediaData = data
 
 			uploadData, keyMaterialB64, err := lc.encryptFileData(data)
 			if err != nil {
@@ -581,9 +578,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				Int("original_size", len(data)).
 				Msg("Prepared plain video message")
 		} else {
-			if isGroup {
-				originalMediaData = data
-			}
+			originalMediaData = data
 
 			uploadData, keyMaterialB64, err := lc.encryptVideoData(data)
 			if err != nil {
@@ -621,7 +616,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				var thumbBuf bytes.Buffer
 				jpeg.Encode(&thumbBuf, placeholderImg, &jpeg.Options{Quality: 30})
 				thumbnailData = thumbBuf.Bytes()
-			} else if isGroup {
+			} else {
 				originalThumbData = thumbnailData
 			}
 
@@ -693,9 +688,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		if plainText {
 			plainMediaData = data
 		} else {
-			if isGroup {
-				originalMediaData = data
-			}
+			originalMediaData = data
 
 			uploadData, keyMaterialB64, err := lc.encryptFileData(data)
 			if err != nil {
@@ -756,6 +749,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		delete(contentMetadata, "e2eeVersion")
 		if contentType == int(ContentText) {
 			plainTextBody = textBody
+			maps.Copy(contentMetadata, sticonMetadata)
 		} else {
 			delete(contentMetadata, "OID")
 			delete(contentMetadata, "SID")
@@ -901,6 +895,23 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				contentMetadata["e2eeVersion"] = strconv.Itoa(e2ee.ChunksVersion(retryChunks))
 				sentMsg, err = sendLineMessage(lc.nextReqSeq(), lineMsg)
 			}
+		}
+		if line.IsNoUsableE2EEPublicKey(errPeer) || (errPeer == nil && line.IsE2EEUnavailable(err)) {
+			lc.markPeerNoE2EE(portalMid)
+			lc.UserLogin.Bridge.Log.Warn().Err(err).
+				Str("chat_mid", portalMid).
+				Int("sent_peer_key_id", sentPeerKey).
+				Int("negotiated_peer_key_id", peerRaw).
+				Msg("LINE rejected E2EE for this chat, falling back to plain text")
+			fallBackToPlainText()
+			lineMsg.Chunks = nil
+			lineMsg.Text = plainTextBody
+			lineMsg.Location = location
+			sentMsg, err = sendLineMessage(lc.nextReqSeq(), lineMsg)
+		} else if errPeer != nil {
+			lc.UserLogin.Bridge.Log.Warn().Err(errPeer).
+				Str("chat_mid", portalMid).
+				Msg("Failed to renegotiate the receiver key after LINE rejected it")
 		}
 	}
 
