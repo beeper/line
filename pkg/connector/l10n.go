@@ -30,12 +30,8 @@ var (
 
 	msgStepCredsQRRevokedInstructions = L.Define("login.step.enter_creds.qr_revoked.instructions", "LINE signed this QR login out right away. Log in with your LINE email and password instead.")
 
-	msgStepWaitVerificationInstructions    = L.Define("login.step.wait_verification.instructions", "Please open the LINE app on your mobile device to complete the login.")
-	msgStepWaitVerificationPINInstructions = L.Define(
-		"login.step.wait_verification_pin.instructions", "Open LINE and enter this PIN on your mobile device: {pin}",
-		l10n.WithComment("pin is the numeric verification code to enter in the LINE mobile app"),
-	)
-	msgStepEnterPINInstructions = L.Define(
+	msgStepWaitVerificationInstructions = L.Define("login.step.wait_verification.instructions", "Please open the LINE app on your mobile device to complete the login.")
+	msgStepEnterPINInstructions         = L.Define(
 		"login.step.enter_pin.instructions",
 		"Please open the LINE app on your mobile device and enter this PIN code: **{pin}**\n\nAfter entering the code, click Continue below.",
 		l10n.WithComment("pin is the numeric verification code to enter in the LINE mobile app"),
