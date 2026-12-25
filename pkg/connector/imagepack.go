@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"io"
@@ -24,6 +25,12 @@ import (
 )
 
 var _ bridgev2.StickerImportingNetworkAPI = (*LineClient)(nil)
+
+// Errors from resolveSticker that mean the account cannot send the sticker, not that the lookup failed.
+var (
+	errStickerPackNotOwned = errors.New("LINE sticker pack is not owned")
+	errStickerNotInPack    = errors.New("sticker does not belong to the LINE pack")
+)
 
 var lineAssetID = regexp.MustCompile(`^[0-9A-Za-z]{1,32}$`)
 
@@ -296,11 +303,20 @@ func (lc *LineClient) ownedStickerPack(ctx context.Context, packURL string, refr
 			break
 		}
 	}
-	return nil, nil, fmt.Errorf("LINE sticker pack is not owned")
+	return nil, nil, errStickerPackNotOwned
 }
 
 func stickerMXCKey(mxc id.ContentURIString) database.Key {
 	return database.Key(fmt.Sprintf("line.sticker.mxc.%x", sha256.Sum256([]byte(mxc))))
+}
+
+// rememberSticker maps an uploaded MXC to its LINE sticker or emoji so it can be sent back natively.
+func (lc *LineClient) rememberSticker(ctx context.Context, mxc id.ContentURIString, bridged *event.BridgedSticker) {
+	if lc.UserLogin == nil || lc.UserLogin.Bridge == nil || lc.UserLogin.Bridge.DB == nil {
+		return
+	}
+	raw, _ := json.Marshal(bridged)
+	lc.UserLogin.Bridge.DB.KV.Set(ctx, stickerMXCKey(mxc), string(raw))
 }
 
 func (s lineSticker) asset() (string, string) {
@@ -367,13 +383,7 @@ func (lc *LineClient) importSticker(ctx context.Context, sticker lineSticker) (*
 		return nil, err
 	}
 	bridged := &event.BridgedSticker{Network: "line", ID: sticker.ID, PackURL: linePackURL(sticker.ProductID, sticker.Sticon)}
-	raw, err := json.Marshal(bridged)
-	if err != nil {
-		return nil, err
-	}
-	kv := lc.UserLogin.Bridge.DB.KV
-	key := stickerMXCKey(mxc)
-	kv.Set(ctx, key, string(raw))
+	lc.rememberSticker(ctx, mxc, bridged)
 	return &event.ImagePackImage{
 		URL: mxc, Body: sticker.Body,
 		Info: &event.FileInfo{
@@ -434,5 +444,5 @@ func (lc *LineClient) resolveSticker(ctx context.Context, mxc id.ContentURIStrin
 			return &sticker, nil
 		}
 	}
-	return nil, fmt.Errorf("sticker does not belong to the LINE pack")
+	return nil, errStickerNotInPack
 }

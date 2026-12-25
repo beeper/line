@@ -34,6 +34,11 @@ func (lc *LineClient) newMessageHandler() *handlers.Handler {
 		RecoverClient: lc.recoverClientAfterAuthError,
 		NewClient:     func() *line.Client { return lc.newClient() },
 		DecryptMedia:  lc.decryptImageData,
+		RememberSticon: func(ctx context.Context, mxc string, productID, sticonID string) {
+			lc.rememberSticker(ctx, id.ContentURIString(mxc), &event.BridgedSticker{
+				Network: "line", ID: sticonID, PackURL: linePackURL(productID, true),
+			})
+		},
 	}
 	connector, ok := lc.UserLogin.Bridge.Network.(*LineConnector)
 	if ok && connector.directMedia.Load() {
