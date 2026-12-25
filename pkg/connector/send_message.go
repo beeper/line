@@ -11,6 +11,7 @@ import (
 	"image/jpeg"
 	"maps"
 	"math"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -251,6 +252,19 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				return nil, err
 			} else {
 				mediaData = videoData
+			}
+		}
+		if effectiveMsgType == event.MsgAudio && len(mediaData) <= lineMediaSizeLimits[event.MsgAudio] {
+			var mimeType string
+			if msg.Content.Info != nil {
+				mimeType = msg.Content.Info.MimeType
+			}
+			if mimeType == "" {
+				mimeType = http.DetectContentType(mediaData)
+			}
+			if !isLineAudioFormat(mimeType) && !ffmpeg.Supported() {
+				lc.UserLogin.Bridge.Log.Info().Str("mime_type", mimeType).Msg("LINE can't play this audio without ffmpeg, sending it as a file")
+				effectiveMsgType = event.MsgFile
 			}
 		}
 		if sizeLimit, ok := lineMediaSizeLimits[effectiveMsgType]; ok && len(mediaData) > sizeLimit {
