@@ -260,7 +260,7 @@ func (r *Runner) LoginUnwrapKeyChain(serverPubB64, encryptedKeyChainB64 string) 
 		pubKey := entry.Bytes(4)
 		privKey := entry.Bytes(5)
 		if rawKeyID <= 0 {
-			return nil, fmt.Errorf("keychain entry %d has invalid keyId %d", i, rawKeyID)
+			continue
 		}
 		if _, dup := seen[rawKeyID]; dup {
 			return nil, fmt.Errorf("keychain contains duplicate keyId %d", rawKeyID)
