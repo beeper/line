@@ -77,6 +77,8 @@ Message encryption is hybrid:
 
 `LineClient` implements proactive token refresh based on server-provided duration, with automatic recovery on expiry (refresh token -> re-authentication). Token expiry is detected via LINE error codes 119 and 10051.
 
+Login error mapping (`wrapLineLoginError`) reads the typed status from `line.HTTPStatusCode(err)`. Every login and polling error path must return `newHTTPError(...)` rather than a plain `fmt.Errorf`, or the 429/5xx mapping silently misses it.
+
 ## Logging
 
 Uses `zerolog`. Pre-commit hooks enforce: no `Msgf` (use `Msg` with structured fields), use `Stringer` interface where applicable.
