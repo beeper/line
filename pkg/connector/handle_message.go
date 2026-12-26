@@ -339,7 +339,8 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 				}
 			} else {
 				// 1-1 Decryption
-				if pt, err := lc.E2EE.DecryptMessageV2(msg, msg.From == lc.Mid || msg.From == string(lc.UserLogin.ID)); err == nil {
+				messageFromMe := lc.isOwnMid(msg.From)
+				if pt, err := lc.E2EE.DecryptMessageV2(msg, messageFromMe); err == nil {
 					bodyText = pt
 					decryptionFailed = false
 				} else {
@@ -358,7 +359,6 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 					} else {
 						peerMid := msg.From
 						peerKeyID := 0
-						messageFromMe := peerMid == lc.Mid || peerMid == string(lc.UserLogin.ID)
 						if messageFromMe {
 							peerMid = msg.To
 						}
