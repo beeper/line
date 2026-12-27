@@ -292,13 +292,16 @@ func (m *Manager) LoadMyKeyFromExportedMap(exported map[string]string) error {
 	return m.LoadMyKeyFromSecureData(map[string]any{"exportedKeyMap": raw})
 }
 
-func (m *Manager) InitFromLoginKeyChain(serverPubB64, encryptedKeyChainB64 string) (map[string]string, error) {
-	keys, err := m.runner.LoginUnwrapKeyChain(serverPubB64, encryptedKeyChainB64)
+type SkippedKeyChainEntry = gen.SkippedKeyChainEntry
+
+const KeyChainSkipDuplicate = gen.KeyChainSkipDuplicate
+
+var ErrLoginKeyNotInitialized = gen.ErrLoginKeyNotInitialized
+
+func (m *Manager) InitFromLoginKeyChain(serverPubB64, encryptedKeyChainB64 string) (map[string]string, []SkippedKeyChainEntry, error) {
+	keys, skipped, err := m.runner.LoginUnwrapKeyChain(serverPubB64, encryptedKeyChainB64)
 	if err != nil {
-		return nil, err
-	}
-	if len(keys) == 0 {
-		return nil, fmt.Errorf("no keys unwrapped")
+		return nil, skipped, err
 	}
 	// Sort keys by raw id desc and pick the latest for self
 	sort.Slice(keys, func(i, j int) bool { return keys[i].RawKeyID > keys[j].RawKeyID })
@@ -312,9 +315,9 @@ func (m *Manager) InitFromLoginKeyChain(serverPubB64, encryptedKeyChainB64 strin
 		}
 	}
 	if err := m.LoadMyKey(keys[0].Exported); err != nil {
-		return nil, err
+		return nil, skipped, err
 	}
-	return exportedMap, nil
+	return exportedMap, skipped, nil
 }
 
 func (m *Manager) EncryptMessageV2(chatID, from string, myKeyID int, peerPubKeyB64 string, senderKeyID, receiverKeyID, contentType int, plaintext string) ([]string, error) {

@@ -10,6 +10,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"sync"
 
@@ -45,6 +47,34 @@ type UnwrappedKey struct {
 	Version  int    `json:"version"`
 	RawKeyID int    `json:"rawKeyId"`
 }
+
+type KeyChainSkipReason string
+
+const (
+	KeyChainSkipNotAStruct       KeyChainSkipReason = "not_a_struct"
+	KeyChainSkipMissingKeyID     KeyChainSkipReason = "missing_key_id"
+	KeyChainSkipInvalidKeyIDType KeyChainSkipReason = "invalid_key_id_type"
+	KeyChainSkipInvalidKeyID     KeyChainSkipReason = "invalid_key_id"
+	KeyChainSkipInvalidKeyLength KeyChainSkipReason = "invalid_key_length"
+	KeyChainSkipKeyPairMismatch  KeyChainSkipReason = "key_pair_mismatch"
+	KeyChainSkipDuplicate        KeyChainSkipReason = "duplicate_key_id"
+	KeyChainSkipConflictingKeyID KeyChainSkipReason = "conflicting_key_id"
+)
+
+type SkippedKeyChainEntry struct {
+	Index      int                `json:"index"`
+	Reason     KeyChainSkipReason `json:"reason"`
+	Version    int                `json:"version"`
+	RawKeyID   int                `json:"raw_key_id"`
+	HasKeyID   bool               `json:"has_key_id"`
+	PubKeyLen  int                `json:"pub_key_len"`
+	PrivKeyLen int                `json:"priv_key_len"`
+}
+
+var (
+	ErrNoUsableKeyChainKeys   = errors.New("login keychain contains no usable keys")
+	ErrLoginKeyNotInitialized = errors.New("login key not initialized")
+)
 
 type Runner struct {
 	mu               sync.Mutex
@@ -211,85 +241,170 @@ func decodeExportedKey(b64 string) (*keyEntry, error) {
 	}, nil
 }
 
-func (r *Runner) LoginUnwrapKeyChain(serverPubB64, encryptedKeyChainB64 string) ([]UnwrappedKey, error) {
+func decodeKeyChainKeyID(entry thrift.Struct) (id int, has bool, validType bool) {
+	raw, ok := entry[2]
+	if !ok {
+		return 0, false, true
+	}
+	switch v := raw.(type) {
+	case int32:
+		return int(v), true, true
+	case int16:
+		return int(v), true, true
+	case int8:
+		return int(v), true, true
+	case int64:
+		if v < math.MinInt32 || v > math.MaxInt32 {
+			return 0, true, true
+		}
+		return int(v), true, true
+	default:
+		return 0, true, false
+	}
+}
+
+func (r *Runner) LoginUnwrapKeyChain(serverPubB64, encryptedKeyChainB64 string) ([]UnwrappedKey, []SkippedKeyChainEntry, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.failure != nil {
-		return nil, r.failure
+		return nil, nil, r.failure
 	}
 	if len(r.loginPrivKey) != 32 {
-		return nil, errors.New("login key not initialized")
+		return nil, nil, ErrLoginKeyNotInitialized
 	}
 	normalizedServerPub, err := normalizeServerPublicKeyB64(serverPubB64)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	serverPubBytes, err := base64.StdEncoding.DecodeString(normalizedServerPub)
 	if err != nil {
-		return nil, fmt.Errorf("invalid server public key: %w", err)
+		return nil, nil, fmt.Errorf("invalid server public key: %w", err)
 	}
 	encKeyChainBytes, err := base64.StdEncoding.DecodeString(encryptedKeyChainB64)
 	if err != nil {
-		return nil, fmt.Errorf("invalid encrypted key chain: %w", err)
+		return nil, nil, fmt.Errorf("invalid encrypted key chain: %w", err)
 	}
 	ch, err := ltsm.NewChannel(r.loginPrivKey, serverPubBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	plainKeyChain, err := ch.DecryptKeyChain(encKeyChainBytes)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt key chain: %w", err)
+		return nil, nil, fmt.Errorf("decrypt key chain: %w", err)
 	}
 	root, err := thrift.ReadCompactStruct(plainKeyChain)
 	if err != nil {
-		return nil, fmt.Errorf("decode key chain thrift: %w", err)
+		return nil, nil, fmt.Errorf("decode key chain thrift: %w", err)
 	}
 	rawEntries := root.List(1)
 	if len(rawEntries) == 0 {
-		return nil, errors.New("login keychain is empty")
+		return nil, nil, fmt.Errorf("%w: keychain list is empty", ErrNoUsableKeyChainKeys)
 	}
-	seen := make(map[int]struct{}, len(rawEntries))
-	keys := make([]UnwrappedKey, 0, len(rawEntries))
+	type indexedKey struct {
+		index int
+		entry keyEntry
+	}
+	byID := make(map[int]indexedKey, len(rawEntries))
+	conflicted := make(map[int]struct{})
+	var skipped []SkippedKeyChainEntry
 	for i, item := range rawEntries {
 		entry := thrift.AsStruct(item)
 		if entry == nil {
-			return nil, fmt.Errorf("keychain entry %d is not a struct", i)
-		}
-		version := int(entry.I32(1))
-		rawKeyID := int(entry.I32(2))
-		pubKey := entry.Bytes(4)
-		privKey := entry.Bytes(5)
-		if rawKeyID <= 0 {
+			skipped = append(skipped, SkippedKeyChainEntry{
+				Index:  i,
+				Reason: KeyChainSkipNotAStruct,
+			})
 			continue
 		}
-		if _, dup := seen[rawKeyID]; dup {
-			return nil, fmt.Errorf("keychain contains duplicate keyId %d", rawKeyID)
+		version := int(entry.I32(1))
+		rawKeyID, hasKeyID, validKeyIDType := decodeKeyChainKeyID(entry)
+		pubKey := entry.Bytes(4)
+		privKey := entry.Bytes(5)
+		skip := func(reason KeyChainSkipReason) {
+			skipped = append(skipped, SkippedKeyChainEntry{
+				Index:      i,
+				Reason:     reason,
+				Version:    version,
+				RawKeyID:   rawKeyID,
+				HasKeyID:   hasKeyID,
+				PubKeyLen:  len(pubKey),
+				PrivKeyLen: len(privKey),
+			})
 		}
-		seen[rawKeyID] = struct{}{}
+		if !hasKeyID {
+			skip(KeyChainSkipMissingKeyID)
+			continue
+		}
+		if !validKeyIDType {
+			skip(KeyChainSkipInvalidKeyIDType)
+			continue
+		}
+		if rawKeyID <= 0 {
+			skip(KeyChainSkipInvalidKeyID)
+			continue
+		}
 		if len(privKey) != 32 || len(pubKey) != 32 {
-			return nil, fmt.Errorf("keychain entry %d has invalid key lengths (priv=%d pub=%d)", i, len(privKey), len(pubKey))
+			skip(KeyChainSkipInvalidKeyLength)
+			continue
 		}
 		derivedPub, err := ltsm.PublicKeyFromPrivate(privKey)
-		if err != nil {
-			return nil, fmt.Errorf("keychain entry %d derive pubkey: %w", i, err)
+		if err != nil || !bytes.Equal(derivedPub, pubKey) {
+			skip(KeyChainSkipKeyPairMismatch)
+			continue
 		}
-		if !bytes.Equal(derivedPub, pubKey) {
-			return nil, fmt.Errorf("keychain entry %d key pair mismatch", i)
+		if _, isConflicted := conflicted[rawKeyID]; isConflicted {
+			skip(KeyChainSkipConflictingKeyID)
+			continue
 		}
-		id := r.putKey(&keyEntry{
-			version:  version,
-			rawKeyID: rawKeyID,
-			privKey:  privKey,
-			pubKey:   pubKey,
-		})
+		if prev, dup := byID[rawKeyID]; dup {
+			if bytes.Equal(prev.entry.privKey, privKey) && bytes.Equal(prev.entry.pubKey, pubKey) {
+				skip(KeyChainSkipDuplicate)
+				continue
+			}
+			delete(byID, rawKeyID)
+			conflicted[rawKeyID] = struct{}{}
+			skipped = append(skipped, SkippedKeyChainEntry{
+				Index:      prev.index,
+				Reason:     KeyChainSkipConflictingKeyID,
+				Version:    prev.entry.version,
+				RawKeyID:   prev.entry.rawKeyID,
+				HasKeyID:   true,
+				PubKeyLen:  len(prev.entry.pubKey),
+				PrivKeyLen: len(prev.entry.privKey),
+			})
+			skip(KeyChainSkipConflictingKeyID)
+			continue
+		}
+		byID[rawKeyID] = indexedKey{
+			index: i,
+			entry: keyEntry{
+				version:  version,
+				rawKeyID: rawKeyID,
+				privKey:  privKey,
+				pubKey:   pubKey,
+			},
+		}
+	}
+	if len(byID) == 0 {
+		return nil, skipped, ErrNoUsableKeyChainKeys
+	}
+	ids := make([]int, 0, len(byID))
+	for rawKeyID := range byID {
+		ids = append(ids, rawKeyID)
+	}
+	slices.Sort(ids)
+	keys := make([]UnwrappedKey, 0, len(ids))
+	for _, rawKeyID := range ids {
+		entry := byID[rawKeyID].entry
+		id := r.putKey(&entry)
 		keys = append(keys, UnwrappedKey{
 			KeyID:    id,
-			Exported: encodeExportedKey(version, rawKeyID, privKey, pubKey),
-			Version:  version,
-			RawKeyID: rawKeyID,
+			Exported: encodeExportedKey(entry.version, entry.rawKeyID, entry.privKey, entry.pubKey),
+			Version:  entry.version,
+			RawKeyID: entry.rawKeyID,
 		})
 	}
-	return keys, nil
+	return keys, skipped, nil
 }
 
 func (r *Runner) KeyLoad(b64Key string) (int, error) {
