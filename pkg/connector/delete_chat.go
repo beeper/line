@@ -28,6 +28,9 @@ func (lc *LineClient) HandleMatrixDeleteChat(ctx context.Context, msg *bridgev2.
 		_, err := lc.callLine(ctx, func(client *line.Client) error {
 			return client.RejectChatInvitationContext(ctx, int64(reqSeq), chatMid)
 		})
+		if err == nil {
+			lc.recordSelfLeave(chatMid)
+		}
 		return wrapSendError(err)
 	}
 	lc.forgetActiveMessageBox(chatMid, nil)

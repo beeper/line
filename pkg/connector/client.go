@@ -126,6 +126,9 @@ type LineClient struct {
 	contactRefreshMu   sync.Mutex
 	remoteProfileMu    sync.Mutex
 	prefetchMessagesMu sync.Mutex
+	bgSyncMu           sync.Mutex
+	bgSyncRunning      bool
+	bgSyncPending      *backgroundSyncWork
 
 	// cacheMu protects peerKeys, blockedUsers, contactCache, mediaFlowCache,
 	// noE2EEGroups, groupMemberCache, generatedGroupNameCache, knownMemberChatMIDs, and ownReadTargets.
@@ -139,9 +142,13 @@ type LineClient struct {
 	groupMemberCache        map[string][]string // chatMid -> list of member MIDs from CreateGroup or getChatMemberMIDs
 	generatedGroupNameCache map[string]bool     // chatMid -> true when Matrix name should be generated from member names
 	knownMemberChatMIDs     map[string]struct{} // chatMid -> current member chats returned by getAllChatMids
-	reactionIconMXC         map[int]string      // predefinedReactionType -> cached MXC URI
-	paidReactionIconMXC     map[string]string   // LINE sticon URL -> cached MXC URI
-	unblockBackfills        sync.Map            // chat MID -> *unblockBackfillState while unblock history restoration is active
+	recentSelfLeaves        map[string]time.Time
+	recentSelfJoins         map[string]time.Time
+	chatOpGen               map[string]uint64
+	chatOpResyncGen         uint64
+	reactionIconMXC         map[int]string    // predefinedReactionType -> cached MXC URI
+	paidReactionIconMXC     map[string]string // LINE sticon URL -> cached MXC URI
+	unblockBackfills        sync.Map          // chat MID -> *unblockBackfillState while unblock history restoration is active
 
 	avatarSlotsOnce sync.Once
 	avatarSlots     chan struct{}
@@ -875,7 +882,6 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 		})
 		return false
 	} else {
-		lc.E2EE = mgr
 		if meta, ok := lc.UserLogin.Metadata.(*UserLoginMetadata); ok && len(meta.ExportedKeyMap) > 0 {
 			if err := mgr.LoadMyKeyFromExportedMap(meta.ExportedKeyMap); err != nil {
 				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to load E2EE key from DB metadata")
@@ -883,6 +889,7 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 				lc.UserLogin.Bridge.Log.Info().Int("exported_keys", len(meta.ExportedKeyMap)).Msg("Loaded E2EE key from DB metadata")
 			}
 		}
+		lc.E2EE = mgr
 		if ctx.Err() != nil {
 			return false
 		}
@@ -944,41 +951,16 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 		}
 	}
 
-	// Create/sync group portals before message prefetching or SSE polling can
-	// deliver messages. Otherwise an existing LINE group whose Matrix room
-	// doesn't exist yet may be created by the first message, which makes the
-	// sender's existing membership look like a fresh join. The revision is taken
-	// first so operations that arrive during the sync are replayed, and with
-	// backfill every chat's catch-up is queued before live events.
 	localRev, ok := lc.seedLocalRevision(ctx)
 	if !ok {
 		return false
 	}
-	allBoxes, activeMap, boxesOK := lc.fetchSyncMessageBoxes(ctx, true)
-	var knownBoxes map[string]line.MessageBox
-	if boxesOK {
-		knownBoxes = messageBoxMap(allBoxes)
-	}
-	lc.syncChatsNow(ctx, knownBoxes)
-	if lc.backfillEnabled() {
-		if boxesOK {
-			lc.processMessageBoxes(ctx, allBoxes, activeMap)
-		}
-	} else {
-		if boxesOK {
-			lc.wg.Add(1)
-			go func() {
-				defer lc.wg.Done()
-				lc.processMessageBoxes(ctx, allBoxes, activeMap)
-			}()
-		}
-		lc.wg.Add(1)
-		go lc.prefetchMessages(ctx)
-	}
+	bgWork := lc.prepareStartupSync(ctx, true)
 	if ctx.Err() != nil {
 		return false
 	}
 
+	lc.scheduleBackgroundSync(ctx, bgWork)
 	lc.wg.Add(2)
 	go lc.pollLoopFrom(ctx, localRev)
 	go lc.pollMessageBoxRemovals(ctx)

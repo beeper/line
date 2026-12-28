@@ -82,5 +82,12 @@ func (lc *LineClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2.
 		return nil, nil
 	}
 	_, err := lc.callLine(ctx, call)
+	if err == nil {
+		if msg.Type == bridgev2.Leave || msg.Type == bridgev2.RejectInvite {
+			lc.recordSelfLeave(chatMid)
+		} else {
+			lc.bumpChatOpGen(chatMid)
+		}
+	}
 	return nil, wrapSendError(err)
 }

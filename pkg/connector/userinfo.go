@@ -263,38 +263,8 @@ func (lc *LineClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) 
 	if contactErr != nil {
 		contact = line.Contact{Mid: mid, DisplayName: mid}
 	}
-	dmType := database.RoomTypeDM
-	chatName := contact.EffectiveDisplayName()
-	info := &bridgev2.ChatInfo{
-		Type:        &dmType,
-		Name:        &chatName,
-		Avatar:      lc.avatarFromPicturePath(contact.PicturePath),
-		UserBlocked: ptr.Ptr(lc.isUserBlocked(mid)),
-		CanBackfill: true,
-		Members: &bridgev2.ChatMemberList{
-			IsFull: true,
-			MemberMap: chatMemberMapFromList([]bridgev2.ChatMember{
-				{
-					EventSender: bridgev2.EventSender{
-						IsFromMe: true,
-						Sender:   networkid.UserID(lc.UserLogin.ID),
-					},
-					Membership: event.MembershipJoin,
-					PowerLevel: ptr.Ptr(100),
-				},
-				{
-					EventSender: bridgev2.EventSender{
-						Sender: networkid.UserID(portal.ID),
-					},
-					Membership: event.MembershipJoin,
-					PowerLevel: ptr.Ptr(0),
-				},
-			}),
-		},
-	}
-	if contactErr == nil && contact.HasSettings {
-		lc.setNativeMute(ctx, info, mid, contact.NotificationDisabled())
-	}
+	info := lc.buildDMChatInfo(ctx, mid, portal, contact, contactErr == nil, true, false)
+	info.UserBlocked = ptr.Ptr(lc.isUserBlocked(mid))
 	return info, nil
 }
 
@@ -322,11 +292,7 @@ func (lc *LineClient) getContact(ctx context.Context, mid string) line.Contact {
 	return contact
 }
 
-func (lc *LineClient) cachedUserInfo(mid string) *bridgev2.UserInfo {
-	contact, ok := lc.getCachedContact(mid)
-	if !ok {
-		return nil
-	}
+func (lc *LineClient) userInfoFromContact(mid string, contact line.Contact) *bridgev2.UserInfo {
 	name := contact.EffectiveDisplayName()
 	if name == mid {
 		return nil
@@ -336,6 +302,14 @@ func (lc *LineClient) cachedUserInfo(mid string) *bridgev2.UserInfo {
 		Name:        &name,
 		Avatar:      lc.avatarFromPicturePath(contact.PicturePath),
 	}
+}
+
+func (lc *LineClient) cachedUserInfo(mid string) *bridgev2.UserInfo {
+	contact, ok := lc.getCachedContact(mid)
+	if !ok {
+		return nil
+	}
+	return lc.userInfoFromContact(mid, contact)
 }
 
 func (lc *LineClient) getCachedContact(mid string) (line.Contact, bool) {
@@ -522,7 +496,12 @@ func (lc *LineClient) ResolveIdentifier(ctx context.Context, identifier string, 
 		return nil, fmt.Errorf("failed to get portal: %w", err)
 	}
 	ghostInfo, _ := lc.GetUserInfo(ctx, ghost)
-	portalInfo, _ := lc.GetChatInfo(ctx, portal)
+	contact, contactErr := lc.lookupContact(ctx, mid)
+	if contactErr != nil {
+		contact = line.Contact{Mid: mid, DisplayName: mid}
+	}
+	portalInfo := lc.buildDMChatInfo(ctx, mid, nil, contact, contactErr == nil, true, false)
+	portalInfo.UserBlocked = ptr.Ptr(lc.isUserBlocked(mid))
 	return &bridgev2.ResolveIdentifierResponse{
 		Ghost:    ghost,
 		UserID:   userID,

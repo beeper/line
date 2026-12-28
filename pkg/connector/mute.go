@@ -41,7 +41,7 @@ func (lc *LineClient) setNativeMute(ctx context.Context, info *bridgev2.ChatInfo
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", chatMid).Msg("Failed to get portal for mute sync")
 		return
 	}
-	if portal == nil || portal.MXID == "" {
+	if !portalHasMatrixRoom(portal) {
 		mutedUntil := nativeMutedUntil(muted)
 		info.UserLocal = &bridgev2.UserLocalPortalInfo{MutedUntil: &mutedUntil}
 	}

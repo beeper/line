@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -32,6 +31,8 @@ import (
 
 const (
 	prefetchMessagesConcurrency               = 4
+	startupChatSyncConcurrency                = 4
+	recentSelfLeaveTTL                        = 5 * time.Minute
 	messageBoxPageLimit                       = 100
 	startupBackfillMessageLimit               = 50
 	backfillPageSize                          = 50
@@ -116,6 +117,7 @@ var (
 	}
 	sseReconnectDelay        = 3 * time.Second
 	groupPortalCreateWait    = 30 * time.Second
+	activeBoxesRetryDelay    = 500 * time.Millisecond
 	runSilentUnblockBackfill = func(ctx context.Context, lc *LineClient, mid string) {
 		lc.silentBackfillRecentMessages(ctx, mid, startupBackfillMessageLimit)
 	}
@@ -280,21 +282,45 @@ func (lc *LineClient) backfillEnabled() bool {
 	return lc != nil && lc.UserLogin != nil && lc.UserLogin.Bridge != nil && lc.UserLogin.Bridge.Config != nil && lc.UserLogin.Bridge.Config.Backfill.Enabled
 }
 
-func (lc *LineClient) syncDMChats(ctx context.Context) {
-	defer lc.wg.Done()
-	lc.syncMessageBoxes(ctx)
+type messageBoxSyncResult struct {
+	boxes       []line.MessageBox
+	active      map[string]line.MessageBox
+	activeKnown bool
+	ok          bool
 }
 
-func (lc *LineClient) syncMessageBoxes(ctx context.Context) ([]line.MessageBox, bool) {
-	allBoxes, activeMap, ok := lc.fetchSyncMessageBoxes(ctx, true)
-	if !ok {
-		return nil, false
-	}
-	lc.processMessageBoxes(ctx, allBoxes, activeMap)
-	return allBoxes, true
+type dmResyncJob struct {
+	mid                string
+	deliveredID        string
+	createPortal       bool
+	isActive           bool
+	checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
+	lastSeen           string
 }
 
-func (lc *LineClient) fetchSyncMessageBoxes(ctx context.Context, includeDormant bool) ([]line.MessageBox, map[string]line.MessageBox, bool) {
+type backgroundSyncWork struct {
+	activeBoxes         []line.MessageBox
+	activeMap           map[string]line.MessageBox
+	activeKnown         bool
+	memberChatMids      map[string]struct{}
+	missingActiveGroups []string
+	missingActiveDMs    []dmResyncJob
+	dormantGroups       []string
+	includeDormantDMs   bool
+	prefetchActive      bool
+	prefetchDormant     bool
+}
+
+func (w backgroundSyncWork) isEmpty() bool {
+	return len(w.missingActiveGroups) == 0 &&
+		len(w.missingActiveDMs) == 0 &&
+		len(w.dormantGroups) == 0 &&
+		!w.includeDormantDMs &&
+		!(w.prefetchActive && len(w.activeBoxes) > 0) &&
+		!w.prefetchDormant
+}
+
+func (lc *LineClient) fetchActiveMessageBoxes(ctx context.Context, allowFallbackToAll bool) messageBoxSyncResult {
 	backfillEnabled := lc.backfillEnabled()
 	activeOpts := line.MessageBoxesOptions{
 		ActiveOnly:                     true,
@@ -303,17 +329,29 @@ func (lc *LineClient) fetchSyncMessageBoxes(ctx context.Context, includeDormant 
 		LastMessagesPerMessageBoxCount: 0,
 	}
 	activeBoxes, activeErr := lc.fetchAllMessageBoxes(ctx, activeOpts)
-	if activeErr != nil {
-		if ctx.Err() != nil || !includeDormant {
-			lc.UserLogin.Bridge.Log.Warn().Err(activeErr).Msg("Failed to fetch message boxes for DM sync")
-			return nil, nil, false
+	if activeErr != nil && ctx.Err() == nil && isTransientLineError(activeErr) {
+		timer := time.NewTimer(activeBoxesRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return messageBoxSyncResult{}
+		case <-timer.C:
 		}
-		lc.UserLogin.Bridge.Log.Warn().Err(activeErr).Msg("Failed to fetch active message boxes for sync")
+		activeBoxes, activeErr = lc.fetchAllMessageBoxes(ctx, activeOpts)
 	}
-	if !includeDormant {
-		return activeBoxes, messageBoxMap(activeBoxes), true
+	if activeErr == nil {
+		return messageBoxSyncResult{
+			boxes:       activeBoxes,
+			active:      messageBoxMap(activeBoxes),
+			activeKnown: true,
+			ok:          true,
+		}
 	}
-
+	if ctx.Err() != nil || !allowFallbackToAll {
+		lc.UserLogin.Bridge.Log.Warn().Err(activeErr).Msg("Failed to fetch message boxes for DM sync")
+		return messageBoxSyncResult{}
+	}
+	lc.UserLogin.Bridge.Log.Warn().Err(activeErr).Msg("Failed to fetch active message boxes for sync")
 	allOpts := line.MessageBoxesOptions{
 		ActiveOnly:                     false,
 		MessageBoxCountLimit:           messageBoxPageLimit,
@@ -322,40 +360,488 @@ func (lc *LineClient) fetchSyncMessageBoxes(ctx context.Context, includeDormant 
 	}
 	allBoxes, allErr := lc.fetchAllMessageBoxes(ctx, allOpts)
 	if allErr != nil {
-		if ctx.Err() != nil || activeErr != nil {
-			lc.UserLogin.Bridge.Log.Warn().Err(allErr).Msg("Failed to fetch message boxes for DM sync")
-			return nil, nil, false
-		}
-		lc.UserLogin.Bridge.Log.Warn().Err(allErr).Msg("Failed to fetch all message boxes; falling back to active message boxes")
-		return activeBoxes, messageBoxMap(activeBoxes), true
+		lc.UserLogin.Bridge.Log.Warn().Err(allErr).Msg("Failed to fetch message boxes for DM sync")
+		return messageBoxSyncResult{}
 	}
-	if activeErr != nil {
-		return allBoxes, map[string]line.MessageBox{}, true
+	return messageBoxSyncResult{
+		boxes:       allBoxes,
+		active:      map[string]line.MessageBox{},
+		activeKnown: false,
+		ok:          true,
 	}
+}
 
-	allMap := messageBoxMap(allBoxes)
-	for _, box := range activeBoxes {
+func (lc *LineClient) prepareStartupSync(ctx context.Context, includeDormantDMs bool) backgroundSyncWork {
+	boxes := lc.fetchActiveMessageBoxes(ctx, includeDormantDMs)
+	var knownBoxes map[string]line.MessageBox
+	if boxes.ok {
+		knownBoxes = messageBoxMap(boxes.boxes)
+	}
+	activeKnown := boxes.ok && boxes.activeKnown
+	client, memberChatMids, existingGroups, missingGroups, dormantGroups := lc.partitionGroupChats(ctx, boxes.active, activeKnown)
+	var missingDMs []dmResyncJob
+	if activeKnown {
+		syncedGroups := lc.syncGroupChatMIDs(ctx, client, existingGroups, memberChatMids, knownBoxes, boxes.active, true, false)
+		if ctx.Err() == nil {
+			missingDMs = lc.queueExistingMessageBoxes(ctx, boxes.boxes, boxes.active, true, syncedGroups)
+		}
+	} else {
+		missingGroups = append(existingGroups, missingGroups...)
+		if boxes.ok && ctx.Err() == nil {
+			_, missingDMs = lc.collectMessageBoxJobs(boxes.boxes, boxes.active, nil)
+		}
+	}
+	return backgroundSyncWork{
+		activeBoxes:         boxes.boxes,
+		activeMap:           boxes.active,
+		activeKnown:         activeKnown,
+		memberChatMids:      memberChatMids,
+		missingActiveGroups: missingGroups,
+		missingActiveDMs:    missingDMs,
+		dormantGroups:       dormantGroups,
+		includeDormantDMs:   includeDormantDMs && activeKnown,
+		prefetchActive:      boxes.ok && !lc.backfillEnabled(),
+		prefetchDormant:     !lc.backfillEnabled(),
+	}
+}
+
+func appendUniqueMIDs(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, mid := range base {
+		if mid == "" {
+			continue
+		}
+		if _, dup := seen[mid]; !dup {
+			seen[mid] = struct{}{}
+			out = append(out, mid)
+		}
+	}
+	for _, mid := range extra {
+		if mid == "" {
+			continue
+		}
+		if _, dup := seen[mid]; !dup {
+			seen[mid] = struct{}{}
+			out = append(out, mid)
+		}
+	}
+	return out
+}
+
+func mergeDMResyncJobs(prev, next []dmResyncJob) []dmResyncJob {
+	if len(next) == 0 {
+		return prev
+	}
+	if len(prev) == 0 {
+		return next
+	}
+	byMID := make(map[string]int, len(prev)+len(next))
+	out := make([]dmResyncJob, 0, len(prev)+len(next))
+	for _, dm := range prev {
+		byMID[dm.mid] = len(out)
+		out = append(out, dm)
+	}
+	for _, dm := range next {
+		if idx, exists := byMID[dm.mid]; exists {
+			out[idx] = dm
+		} else {
+			byMID[dm.mid] = len(out)
+			out = append(out, dm)
+		}
+	}
+	return out
+}
+
+func mergeMessageBoxSlices(prev, next []line.MessageBox) []line.MessageBox {
+	if len(next) == 0 {
+		return prev
+	}
+	if len(prev) == 0 {
+		return next
+	}
+	byID := make(map[string]int, len(prev)+len(next))
+	out := make([]line.MessageBox, 0, len(prev)+len(next))
+	for _, box := range prev {
 		if box.ID == "" {
 			continue
 		}
-		if _, exists := allMap[box.ID]; !exists {
-			allBoxes = append(allBoxes, box)
-			allMap[box.ID] = box
+		byID[box.ID] = len(out)
+		out = append(out, box)
+	}
+	for _, box := range next {
+		if box.ID == "" {
+			continue
+		}
+		if idx, exists := byID[box.ID]; exists {
+			out[idx] = box
+		} else {
+			byID[box.ID] = len(out)
+			out = append(out, box)
 		}
 	}
-	return allBoxes, messageBoxMap(activeBoxes), true
+	return out
 }
 
-func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []line.MessageBox, activeBoxes map[string]line.MessageBox) {
-	backfillEnabled := lc.backfillEnabled()
-	type dmResync struct {
-		mid                string
-		createPortal       bool
-		checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
-		lastSeen           string
+func mergeBackgroundSyncWork(prev, next backgroundSyncWork) backgroundSyncWork {
+	merged := backgroundSyncWork{
+		missingActiveGroups: appendUniqueMIDs(prev.missingActiveGroups, next.missingActiveGroups),
+		missingActiveDMs:    mergeDMResyncJobs(prev.missingActiveDMs, next.missingActiveDMs),
+		prefetchActive:      prev.prefetchActive || next.prefetchActive,
+		prefetchDormant:     prev.prefetchDormant || next.prefetchDormant,
 	}
-	dms := make([]dmResync, 0, len(messageBoxes))
-	dmMIDs := make([]string, 0, len(messageBoxes))
+	if len(prev.memberChatMids) > 0 || len(next.memberChatMids) > 0 {
+		merged.memberChatMids = make(map[string]struct{}, len(prev.memberChatMids)+len(next.memberChatMids))
+		for mid := range prev.memberChatMids {
+			merged.memberChatMids[mid] = struct{}{}
+		}
+		for mid := range next.memberChatMids {
+			merged.memberChatMids[mid] = struct{}{}
+		}
+	}
+	prevHasUnverified := !prev.activeKnown && (len(prev.missingActiveGroups) > 0 || len(prev.missingActiveDMs) > 0 || (prev.prefetchActive && len(prev.activeBoxes) > 0))
+	nextHasUnverified := !next.activeKnown && (len(next.missingActiveGroups) > 0 || len(next.missingActiveDMs) > 0 || (next.prefetchActive && len(next.activeBoxes) > 0))
+	hasFallbackAllBoxes := (!prev.activeKnown && len(prev.activeBoxes) > 0) || (!next.activeKnown && len(next.activeBoxes) > 0)
+	switch {
+	case prevHasUnverified || nextHasUnverified:
+		merged.activeBoxes = mergeMessageBoxSlices(prev.activeBoxes, next.activeBoxes)
+		merged.activeMap = map[string]line.MessageBox{}
+		merged.activeKnown = false
+	case next.activeKnown:
+		merged.activeBoxes = next.activeBoxes
+		merged.activeMap = next.activeMap
+		merged.activeKnown = true
+	case prev.activeKnown:
+		merged.activeBoxes = prev.activeBoxes
+		merged.activeMap = prev.activeMap
+		merged.activeKnown = true
+	default:
+		merged.activeBoxes = mergeMessageBoxSlices(prev.activeBoxes, next.activeBoxes)
+		merged.activeMap = next.activeMap
+	}
+	merged.includeDormantDMs = (prev.includeDormantDMs || next.includeDormantDMs) && !hasFallbackAllBoxes
+
+	activeSet := make(map[string]struct{}, len(merged.missingActiveGroups)+len(merged.activeMap))
+	for _, mid := range merged.missingActiveGroups {
+		activeSet[mid] = struct{}{}
+	}
+	for mid := range merged.activeMap {
+		activeSet[mid] = struct{}{}
+	}
+	for _, mid := range appendUniqueMIDs(prev.dormantGroups, next.dormantGroups) {
+		if _, promoted := activeSet[mid]; !promoted {
+			merged.dormantGroups = append(merged.dormantGroups, mid)
+		}
+	}
+	return merged
+}
+
+func (lc *LineClient) scheduleBackgroundSync(ctx context.Context, work backgroundSyncWork) {
+	if ctx.Err() != nil || work.isEmpty() {
+		return
+	}
+	lc.bgSyncMu.Lock()
+	if lc.bgSyncRunning {
+		activePart := backgroundSyncWork{
+			activeBoxes:         work.activeBoxes,
+			activeMap:           work.activeMap,
+			activeKnown:         work.activeKnown,
+			memberChatMids:      work.memberChatMids,
+			missingActiveGroups: work.missingActiveGroups,
+			missingActiveDMs:    work.missingActiveDMs,
+			prefetchActive:      work.prefetchActive,
+		}
+		dormantPart := backgroundSyncWork{
+			activeBoxes:       work.activeBoxes,
+			activeMap:         work.activeMap,
+			activeKnown:       work.activeKnown,
+			memberChatMids:    work.memberChatMids,
+			dormantGroups:     work.dormantGroups,
+			includeDormantDMs: work.includeDormantDMs,
+			prefetchDormant:   work.prefetchDormant,
+		}
+		if !dormantPart.isEmpty() {
+			if lc.bgSyncPending == nil {
+				lc.bgSyncPending = &dormantPart
+			} else {
+				merged := mergeBackgroundSyncWork(*lc.bgSyncPending, dormantPart)
+				lc.bgSyncPending = &merged
+			}
+		} else if lc.bgSyncPending != nil && work.activeKnown {
+			lc.bgSyncPending.activeBoxes = work.activeBoxes
+			lc.bgSyncPending.activeMap = work.activeMap
+			lc.bgSyncPending.activeKnown = true
+		}
+		if lc.bgSyncPending != nil && len(lc.bgSyncPending.dormantGroups) > 0 {
+			promoted := make(map[string]struct{}, len(work.missingActiveGroups)+len(work.activeMap))
+			for _, mid := range work.missingActiveGroups {
+				promoted[mid] = struct{}{}
+			}
+			for mid := range work.activeMap {
+				promoted[mid] = struct{}{}
+			}
+			if len(promoted) > 0 {
+				kept := lc.bgSyncPending.dormantGroups[:0]
+				for _, mid := range lc.bgSyncPending.dormantGroups {
+					if _, isPromoted := promoted[mid]; !isPromoted {
+						kept = append(kept, mid)
+					}
+				}
+				lc.bgSyncPending.dormantGroups = kept
+			}
+		}
+		if lc.bgSyncPending != nil && lc.bgSyncPending.isEmpty() {
+			lc.bgSyncPending = nil
+		}
+		runActiveNow := !activePart.isEmpty()
+		if runActiveNow {
+			lc.wg.Add(1)
+		}
+		lc.bgSyncMu.Unlock()
+		if runActiveNow {
+			go func() {
+				defer lc.wg.Done()
+				if ctx.Err() == nil {
+					lc.runBackgroundSync(ctx, activePart)
+				}
+			}()
+		}
+		return
+	}
+	lc.bgSyncRunning = true
+	lc.wg.Add(1)
+	lc.bgSyncMu.Unlock()
+
+	go func() {
+		defer lc.wg.Done()
+		for {
+			if ctx.Err() == nil {
+				lc.runBackgroundSync(ctx, work)
+			}
+			lc.bgSyncMu.Lock()
+			if lc.bgSyncPending == nil || ctx.Err() != nil {
+				lc.bgSyncPending = nil
+				lc.bgSyncRunning = false
+				lc.bgSyncMu.Unlock()
+				return
+			}
+			work = *lc.bgSyncPending
+			lc.bgSyncPending = nil
+			lc.bgSyncMu.Unlock()
+		}
+	}()
+}
+
+func (lc *LineClient) runBackgroundSync(ctx context.Context, work backgroundSyncWork) {
+	activeKnownBoxes := messageBoxMap(work.activeBoxes)
+	if len(work.missingActiveGroups) > 0 && ctx.Err() == nil {
+		lc.syncGroupChatMIDs(ctx, nil, work.missingActiveGroups, work.memberChatMids, activeKnownBoxes, work.activeMap, work.activeKnown, true)
+	}
+	if len(work.missingActiveDMs) > 0 && ctx.Err() == nil {
+		lc.syncDMJobs(ctx, work.missingActiveDMs, work.activeKnown, false, true)
+	}
+	if work.prefetchActive && len(work.activeBoxes) > 0 && ctx.Err() == nil {
+		lc.prefetchMessageBoxes(ctx, work.activeBoxes, false, nil)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	knownBoxes := make(map[string]line.MessageBox, len(work.activeMap))
+	for id, box := range work.activeMap {
+		knownBoxes[id] = box
+	}
+	var dormantDMBoxes []line.MessageBox
+	if work.includeDormantDMs {
+		allOpts := line.MessageBoxesOptions{
+			ActiveOnly:                     false,
+			MessageBoxCountLimit:           messageBoxPageLimit,
+			WithUnreadCount:                lc.backfillEnabled(),
+			LastMessagesPerMessageBoxCount: 0,
+		}
+		allBoxes, allErr := lc.fetchAllMessageBoxes(ctx, allOpts)
+		if ctx.Err() != nil {
+			return
+		}
+		if allErr != nil {
+			lc.UserLogin.Bridge.Log.Warn().Err(allErr).Msg("Failed to fetch dormant message boxes for sync")
+		} else {
+			for _, box := range allBoxes {
+				if box.ID == "" {
+					continue
+				}
+				knownBoxes[box.ID] = box
+				if _, isActive := work.activeMap[box.ID]; !isActive && !isChatMID(box.ID) {
+					dormantDMBoxes = append(dormantDMBoxes, box)
+				}
+			}
+		}
+	}
+	if len(work.dormantGroups) > 0 && ctx.Err() == nil {
+		lc.syncGroupChatMIDs(ctx, nil, work.dormantGroups, work.memberChatMids, knownBoxes, work.activeMap, true, true)
+	}
+	if len(dormantDMBoxes) > 0 && ctx.Err() == nil {
+		_, dormantDMs := lc.collectMessageBoxJobs(dormantDMBoxes, work.activeMap, nil)
+		lc.syncDMJobs(ctx, dormantDMs, true, true, true)
+	}
+	if work.prefetchDormant && ctx.Err() == nil {
+		lc.prefetchMessageBoxes(ctx, nil, true, activeKnownBoxes)
+	}
+}
+
+func (lc *LineClient) connectorSyncSem() chan struct{} {
+	if lc != nil && lc.UserLogin != nil && lc.UserLogin.Bridge != nil {
+		if conn, ok := lc.UserLogin.Bridge.Network.(*LineConnector); ok && conn != nil {
+			return conn.chatSyncSem()
+		}
+	}
+	return nil
+}
+
+func runWorkers[T any](ctx context.Context, concurrency int, sem chan struct{}, items []T, fn func(T)) {
+	if len(items) == 0 {
+		return
+	}
+	exec := func(item T) {
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+		}
+		fn(item)
+	}
+	if concurrency <= 1 || len(items) == 1 {
+		for _, item := range items {
+			if ctx.Err() != nil {
+				return
+			}
+			exec(item)
+		}
+		return
+	}
+	if concurrency > len(items) {
+		concurrency = len(items)
+	}
+	jobs := make(chan T)
+	var wg sync.WaitGroup
+	wg.Add(concurrency)
+	for range concurrency {
+		go func() {
+			defer wg.Done()
+			for item := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
+				exec(item)
+			}
+		}()
+	}
+	for _, item := range items {
+		select {
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return
+		case jobs <- item:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+func portalHasMatrixRoom(portal *bridgev2.Portal) bool {
+	if portal == nil {
+		return false
+	}
+	if portal.RoomCreated != nil {
+		return portal.RoomCreated.IsSet()
+	}
+	return portal.MXID != ""
+}
+
+type guardedChatResync struct {
+	*simplevent.ChatResync
+	shouldCreate func() bool
+	onSkipCreate func()
+}
+
+func (evt *guardedChatResync) ShouldCreatePortal() bool {
+	if !evt.ChatResync.ShouldCreatePortal() || (evt.shouldCreate != nil && !evt.shouldCreate()) {
+		if evt.onSkipCreate != nil {
+			evt.onSkipCreate()
+		}
+		return false
+	}
+	return true
+}
+
+func (lc *LineClient) queuePacedChatResync(ctx context.Context, evt *simplevent.ChatResync, shouldCreate func() bool) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	bridge := lc.UserLogin.Bridge
+	if evt.CreatePortal && bridge.Config != nil && !bridge.Config.PortalCreateFilter.ShouldAllow(lc.UserLogin.ID, evt.PortalKey) {
+		evt.CreatePortal = false
+	}
+	willHandle := evt.CreatePortal
+	if !willHandle {
+		existingPortal, _ := bridge.GetExistingPortalByKey(ctx, evt.PortalKey)
+		willHandle = portalHasMatrixRoom(existingPortal)
+	}
+	if !willHandle {
+		return ctx.Err() == nil
+	}
+
+	done := make(chan struct{})
+	var doneOnce sync.Once
+	finish := func() { doneOnce.Do(func() { close(done) }) }
+	prevPost := evt.PostHandleFunc
+	evt.PostHandleFunc = func(postCtx context.Context, portal *bridgev2.Portal) {
+		if prevPost != nil {
+			prevPost(postCtx, portal)
+		}
+		finish()
+	}
+	remoteEvt := &guardedChatResync{
+		ChatResync:   evt,
+		shouldCreate: shouldCreate,
+		onSkipCreate: finish,
+	}
+	res := bridge.QueueRemoteEvent(lc.UserLogin, remoteEvt)
+	if !res.Queued {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(groupPortalCreateWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		bridge.Log.Warn().
+			Object("portal_key", evt.PortalKey).
+			Msg("Timed out waiting for startup chat resync")
+		return ctx.Err() == nil
+	}
+}
+
+type groupFallbackJob struct {
+	mid                string
+	checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
+	lastSeen           string
+}
+
+func (lc *LineClient) collectMessageBoxJobs(messageBoxes []line.MessageBox, activeBoxes map[string]line.MessageBox, syncedGroups map[string]struct{}) ([]groupFallbackJob, []dmResyncJob) {
+	backfillEnabled := lc.backfillEnabled()
+	var groupFallbacks []groupFallbackJob
+	dms := make([]dmResyncJob, 0, len(messageBoxes))
 	seenMIDs := make(map[string]struct{}, len(messageBoxes))
 	for _, box := range messageBoxes {
 		mid := box.ID
@@ -381,28 +867,140 @@ func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []li
 			checkNeedsBackfill = lc.messageBoxNeedsBackfill(*box.LastDeliveredMessageID)
 		}
 		if isChatMID(mid) {
+			if _, alreadySynced := syncedGroups[mid]; alreadySynced {
+				continue
+			}
 			if checkNeedsBackfill != nil {
-				lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
-					EventMeta: simplevent.EventMeta{
-						Type:      bridgev2.RemoteEventChatResync,
-						PortalKey: networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID},
-					},
-					CheckNeedsBackfillFunc: checkNeedsBackfill,
+				groupFallbacks = append(groupFallbacks, groupFallbackJob{
+					mid:                mid,
+					checkNeedsBackfill: checkNeedsBackfill,
+					lastSeen:           box.LastSeenMessageID,
 				})
-				lc.queueCatchUpReadReceipt(mid, box.LastSeenMessageID)
 			}
 			continue
 		}
-		dms = append(dms, dmResync{mid, hasDelivered, checkNeedsBackfill, box.LastSeenMessageID})
-		dmMIDs = append(dmMIDs, mid)
+		dms = append(dms, dmResyncJob{
+			mid:                mid,
+			deliveredID:        deliveredID,
+			createPortal:       hasDelivered,
+			isActive:           isActive,
+			checkNeedsBackfill: checkNeedsBackfill,
+			lastSeen:           box.LastSeenMessageID,
+		})
 	}
-	if err := lc.fetchContacts(ctx, dmMIDs); err != nil {
-		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch contacts for DM sync")
+	return groupFallbacks, dms
+}
+
+func (lc *LineClient) queueExistingMessageBoxes(ctx context.Context, messageBoxes []line.MessageBox, activeBoxes map[string]line.MessageBox, activeKnown bool, syncedGroups map[string]struct{}) []dmResyncJob {
+	if ctx.Err() != nil {
+		return nil
 	}
+	bridge := lc.UserLogin.Bridge
+	groupFallbacks, dms := lc.collectMessageBoxJobs(messageBoxes, activeBoxes, syncedGroups)
+	for _, g := range groupFallbacks {
+		if ctx.Err() != nil {
+			return nil
+		}
+		portalKey := networkid.PortalKey{ID: makePortalID(g.mid), Receiver: lc.UserLogin.ID}
+		existingPortal, _ := bridge.GetExistingPortalByKey(ctx, portalKey)
+		if !portalHasMatrixRoom(existingPortal) {
+			continue
+		}
+		bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventChatResync,
+				PortalKey: portalKey,
+			},
+			CheckNeedsBackfillFunc: g.checkNeedsBackfill,
+		})
+		lc.queueCatchUpReadReceipt(g.mid, g.lastSeen)
+	}
+	var existingDMs, missingDMs []dmResyncJob
 	for _, dm := range dms {
-		lc.queueDMChatResync(ctx, dm.mid, dm.createPortal, backfillEnabled, dm.checkNeedsBackfill)
-		if dm.checkNeedsBackfill != nil {
-			lc.queueCatchUpReadReceipt(dm.mid, dm.lastSeen)
+		portalKey := networkid.PortalKey{ID: makePortalID(dm.mid), Receiver: lc.UserLogin.ID}
+		existingPortal, _ := bridge.GetExistingPortalByKey(ctx, portalKey)
+		if portalHasMatrixRoom(existingPortal) {
+			existingDMs = append(existingDMs, dm)
+		} else if dm.createPortal {
+			missingDMs = append(missingDMs, dm)
+		}
+	}
+	if len(existingDMs) > 0 {
+		lc.syncDMJobs(ctx, existingDMs, activeKnown, false, false)
+	}
+	return missingDMs
+}
+
+func (lc *LineClient) syncDMJobs(ctx context.Context, dms []dmResyncJob, activeKnown, dormant, paced bool) {
+	if ctx.Err() != nil || len(dms) == 0 {
+		return
+	}
+	backfillEnabled := lc.backfillEnabled()
+	bridge := lc.UserLogin.Bridge
+	for chunk := range slices.Chunk(dms, contactFetchBatchSize) {
+		if ctx.Err() != nil {
+			return
+		}
+		filtered := make([]dmResyncJob, 0, len(chunk))
+		chunkMIDs := make([]string, 0, len(chunk))
+		for _, dm := range chunk {
+			if lc.isUserBlocked(dm.mid) {
+				continue
+			}
+			existingPortal, _ := bridge.GetExistingPortalByKey(ctx, networkid.PortalKey{ID: makePortalID(dm.mid), Receiver: lc.UserLogin.ID})
+			if !portalHasMatrixRoom(existingPortal) && lc.shouldSkipDeletedChat(dm.mid, dm.deliveredID) {
+				continue
+			}
+			filtered = append(filtered, dm)
+			chunkMIDs = append(chunkMIDs, dm.mid)
+		}
+		if len(filtered) == 0 {
+			continue
+		}
+		if err := lc.fetchContacts(ctx, chunkMIDs); err != nil {
+			bridge.Log.Warn().Err(err).Msg("Failed to fetch contacts for DM sync")
+		}
+		handleDM := func(dm dmResyncJob) {
+			if lc.isUserBlocked(dm.mid) {
+				return
+			}
+			portalKey := networkid.PortalKey{ID: makePortalID(dm.mid), Receiver: lc.UserLogin.ID}
+			existingPortal, _ := bridge.GetExistingPortalByKey(ctx, portalKey)
+			if !portalHasMatrixRoom(existingPortal) && lc.shouldSkipDeletedChat(dm.mid, dm.deliveredID) {
+				return
+			}
+			canBackfill := !dormant && backfillEnabled && (!activeKnown || dm.isActive)
+			checkNeedsBackfill := dm.checkNeedsBackfill
+			if dormant {
+				checkNeedsBackfill = nil
+			}
+			evt := lc.buildDMChatResync(ctx, dm.mid, dm.createPortal, canBackfill, checkNeedsBackfill)
+			shouldCreate := func() bool {
+				return !lc.isUserBlocked(dm.mid) && !lc.shouldSkipDeletedChat(dm.mid, dm.deliveredID)
+			}
+			if paced {
+				if !lc.queuePacedChatResync(ctx, evt, shouldCreate) {
+					return
+				}
+			} else {
+				bridge.QueueRemoteEvent(lc.UserLogin, &guardedChatResync{
+					ChatResync:   evt,
+					shouldCreate: shouldCreate,
+				})
+			}
+			if checkNeedsBackfill != nil {
+				lc.queueCatchUpReadReceipt(dm.mid, dm.lastSeen)
+			}
+		}
+		if paced {
+			runWorkers(ctx, startupChatSyncConcurrency, lc.connectorSyncSem(), filtered, handleDM)
+		} else {
+			for _, dm := range filtered {
+				if ctx.Err() != nil {
+					return
+				}
+				handleDM(dm)
+			}
 		}
 	}
 }
@@ -436,57 +1034,95 @@ func alwaysNeedsBackfill(context.Context, *database.Message) (bool, error) {
 	return true, nil
 }
 
-// queueDMChatResync emits a ChatResync event with full DM ChatInfo.
-// If createPortal is true, the framework will create the portal when it
-// doesn't already exist (e.g. after the DM was deleted on block).
-// checkNeedsBackfill decides whether an existing portal runs a forward backfill.
-func (lc *LineClient) queueDMChatResync(ctx context.Context, mid string, createPortal, canBackfill bool, checkNeedsBackfill func(context.Context, *database.Message) (bool, error)) {
-	contact := lc.getContact(ctx, mid)
+func (lc *LineClient) buildDMChatInfo(ctx context.Context, mid string, existingPortal *bridgev2.Portal, contact line.Contact, contactOK, canBackfill, excludeFromTimeline bool) *bridgev2.ChatInfo {
 	dmType := database.RoomTypeDM
-	chatName := contact.EffectiveDisplayName()
-	portalKey := networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID}
-	dmInfo := &bridgev2.ChatInfo{
+	selfMember := bridgev2.ChatMember{
+		EventSender: bridgev2.EventSender{
+			IsFromMe: true,
+			Sender:   networkid.UserID(lc.UserLogin.ID),
+		},
+		Membership: event.MembershipJoin,
+		PowerLevel: ptr.Ptr(100),
+	}
+	members := []bridgev2.ChatMember{selfMember}
+	var otherUserID networkid.UserID
+	if !lc.isOwnMID(mid) {
+		peerID := makeUserID(mid)
+		otherUserID = peerID
+		var peerUserInfo *bridgev2.UserInfo
+		if contactOK {
+			peerUserInfo = lc.userInfoFromContact(mid, contact)
+		} else {
+			peerUserInfo = lc.cachedUserInfo(mid)
+		}
+		members = append(members, bridgev2.ChatMember{
+			EventSender: bridgev2.EventSender{
+				Sender: peerID,
+			},
+			UserInfo:   peerUserInfo,
+			Membership: event.MembershipJoin,
+			PowerLevel: ptr.Ptr(0),
+		})
+	}
+	info := &bridgev2.ChatInfo{
 		Type:        &dmType,
-		Name:        &chatName,
-		Avatar:      lc.avatarFromPicturePath(contact.PicturePath),
 		CanBackfill: canBackfill,
 		Members: &bridgev2.ChatMemberList{
 			IsFull:                     true,
-			ExcludeChangesFromTimeline: true,
-			MemberMap: chatMemberMapFromList([]bridgev2.ChatMember{
-				{
-					EventSender: bridgev2.EventSender{
-						IsFromMe: true,
-						Sender:   networkid.UserID(lc.UserLogin.ID),
-					},
-					Membership: event.MembershipJoin,
-					PowerLevel: ptr.Ptr(100),
-				},
-				{
-					EventSender: bridgev2.EventSender{
-						Sender: makeUserID(mid),
-					},
-					UserInfo:   lc.cachedUserInfo(mid),
-					Membership: event.MembershipJoin,
-					PowerLevel: ptr.Ptr(0),
-				},
-			}),
+			OtherUserID:                otherUserID,
+			ExcludeChangesFromTimeline: excludeFromTimeline,
+			MemberMap:                  chatMemberMapFromList(members),
 		},
-		ExcludeChangesFromTimeline: true,
+		ExcludeChangesFromTimeline: excludeFromTimeline,
 	}
-	if contact.HasSettings {
-		lc.setNativeMute(ctx, dmInfo, mid, contact.NotificationDisabled())
+	if lc.isOwnMID(mid) {
+		if contactOK {
+			chatName := contact.EffectiveDisplayName()
+			info.Name = &chatName
+			info.Avatar = lc.avatarFromPicturePath(contact.PicturePath)
+		} else if !portalHasMatrixRoom(existingPortal) {
+			chatName := contact.EffectiveDisplayName()
+			info.Name = &chatName
+		}
+	} else if existingPortal != nil && existingPortal.NameIsCustom && contactOK {
+		if chatName := contact.EffectiveDisplayName(); chatName != mid {
+			info.Name = &chatName
+			info.Avatar = lc.avatarFromPicturePath(contact.PicturePath)
+		}
 	}
-	lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
+	if contactOK && contact.HasSettings {
+		lc.setNativeMute(ctx, info, mid, contact.NotificationDisabled())
+	}
+	return info
+}
+
+func (lc *LineClient) buildDMChatResync(ctx context.Context, mid string, createPortal, canBackfill bool, checkNeedsBackfill func(context.Context, *database.Message) (bool, error)) *simplevent.ChatResync {
+	contact, contactErr := lc.lookupContact(ctx, mid)
+	if contactErr != nil {
+		contact = line.Contact{Mid: mid, DisplayName: mid}
+	}
+	contactOK := contactErr == nil
+	portalKey := networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID}
+	return &simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
 			PortalKey:    portalKey,
 			Timestamp:    time.Now(),
 			CreatePortal: createPortal,
 		},
-		ChatInfo:               dmInfo,
+		GetChatInfoFunc: func(infoCtx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+			c, cOK := contact, contactOK
+			if fresh, ok := lc.getCachedContact(mid); ok {
+				c, cOK = fresh, true
+			}
+			return lc.buildDMChatInfo(infoCtx, mid, portal, c, cOK, canBackfill, true), nil
+		},
 		CheckNeedsBackfillFunc: checkNeedsBackfill,
-	})
+	}
+}
+
+func (lc *LineClient) queueDMChatResync(ctx context.Context, mid string, createPortal, canBackfill bool, checkNeedsBackfill func(context.Context, *database.Message) (bool, error)) {
+	lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, lc.buildDMChatResync(ctx, mid, createPortal, canBackfill, checkNeedsBackfill))
 }
 
 func (lc *LineClient) beginUnblockBackfill(mid string) (*unblockBackfillState, bool) {
@@ -1113,25 +1749,7 @@ func (lc *LineClient) fetchMessagesBefore(ctx context.Context, chatMID string, e
 	return msgs, hasMore, nil
 }
 
-func (lc *LineClient) prefetchMessages(ctx context.Context) {
-	defer lc.wg.Done()
-
-	opts := line.MessageBoxesOptions{
-		ActiveOnly:                     true,
-		MessageBoxCountLimit:           messageBoxPageLimit,
-		WithUnreadCount:                true,
-		LastMessagesPerMessageBoxCount: 0,
-	}
-
-	messageBoxes, err := lc.fetchAllMessageBoxes(ctx, opts)
-	if err != nil {
-		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to prefetch message boxes")
-		return
-	}
-	lc.prefetchMessageBoxes(ctx, messageBoxes)
-}
-
-func (lc *LineClient) prefetchMessageBoxes(ctx context.Context, messageBoxes []line.MessageBox) {
+func (lc *LineClient) prefetchMessageBoxes(ctx context.Context, messageBoxes []line.MessageBox, includeDormantMembers bool, skipBoxes map[string]line.MessageBox) {
 	lc.prefetchMessagesMu.Lock()
 	defer lc.prefetchMessagesMu.Unlock()
 	if ctx.Err() != nil {
@@ -1143,7 +1761,16 @@ func (lc *LineClient) prefetchMessageBoxes(ctx context.Context, messageBoxes []l
 			latestMessageIDs[box.ID] = box.LastDeliveredMessageID.MessageID
 		}
 	}
-	chatMIDs := collectStartupBackfillChatMIDs(messageBoxes, lc.getKnownMemberChatMIDs(), func(mid string) bool {
+	var memberChatMIDs []string
+	if includeDormantMembers {
+		memberChatMIDs = lc.getKnownMemberChatMIDs()
+	}
+	chatMIDs := collectStartupBackfillChatMIDs(messageBoxes, memberChatMIDs, func(mid string) bool {
+		if skipBoxes != nil {
+			if _, ok := skipBoxes[mid]; ok {
+				return true
+			}
+		}
 		return lc.isUserBlocked(mid) || lc.shouldSkipDeletedChat(mid, latestMessageIDs[mid])
 	})
 
@@ -1162,11 +1789,11 @@ func (lc *LineClient) prefetchMessageBoxes(ctx context.Context, messageBoxes []l
 		Msg("Prefetching recent messages")
 
 	caughtUp := make(map[string][]networkid.MessageID)
+	var systemEventGroups []string
 	var caughtUpMu sync.Mutex
 
 	jobs := make(chan string)
 	var workers sync.WaitGroup
-	var backfilledSystemEvents atomic.Bool
 	workers.Add(workerCount)
 	for i := 0; i < workerCount; i++ {
 		go func() {
@@ -1176,8 +1803,10 @@ func (lc *LineClient) prefetchMessageBoxes(ctx context.Context, messageBoxes []l
 					return
 				}
 				systemEvents, queuedMessages := lc.backfillRecentMessages(ctx, chatMID, startupBackfillMessageLimit)
-				if systemEvents {
-					backfilledSystemEvents.Store(true)
+				if systemEvents && isChatMID(chatMID) {
+					caughtUpMu.Lock()
+					systemEventGroups = append(systemEventGroups, chatMID)
+					caughtUpMu.Unlock()
 				}
 				if len(queuedMessages) > 0 {
 					caughtUpMu.Lock()
@@ -1203,12 +1832,19 @@ func (lc *LineClient) prefetchMessageBoxes(ctx context.Context, messageBoxes []l
 		lc.queueStartupReadReceipts(ctx, caughtUp)
 	}
 
-	// Historical membership/name events are real state events. Replay them in
-	// timestamp order, then restore LINE's current authoritative chat state in
-	// a hidden resync so a truncated recent-message window cannot leave a room
-	// at an old membership or name.
-	if backfilledSystemEvents.Load() && ctx.Err() == nil {
-		lc.syncChatsNow(ctx, messageBoxMap(messageBoxes))
+	if len(systemEventGroups) > 0 && ctx.Err() == nil {
+		knownMap := messageBoxMap(messageBoxes)
+		memberGroups := make([]string, 0, len(systemEventGroups))
+		memberSet := make(map[string]struct{}, len(systemEventGroups))
+		for _, mid := range systemEventGroups {
+			if lc.isKnownMemberChatMID(mid) {
+				memberGroups = append(memberGroups, mid)
+				memberSet[mid] = struct{}{}
+			}
+		}
+		if len(memberGroups) > 0 {
+			lc.syncGroupChatMIDs(ctx, nil, memberGroups, memberSet, knownMap, nil, false, true)
+		}
 	}
 }
 
@@ -1331,45 +1967,216 @@ func messageBoxMap(boxes []line.MessageBox) map[string]line.MessageBox {
 	return byID
 }
 
-func (lc *LineClient) syncChats(ctx context.Context) {
-	defer lc.wg.Done()
-	lc.syncChatsNow(ctx, nil)
+func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]line.MessageBox) {
+	client, memberChatMids, existingGroups, missingGroups, _ := lc.partitionGroupChats(ctx, nil, false)
+	allGroups := append(existingGroups, missingGroups...)
+	lc.syncGroupChatMIDs(ctx, client, allGroups, memberChatMids, activeBoxes, nil, false, true)
 }
 
-func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]line.MessageBox) {
+func (lc *LineClient) partitionGroupChats(ctx context.Context, activeMap map[string]line.MessageBox, activeKnown bool) (*line.Client, map[string]struct{}, []string, []string, []string) {
+	fetchedAt := time.Now()
 	client, midsResp, err := callLineResult(lc, ctx, func(client *line.Client) (*line.GetAllChatMidsResponse, error) {
 		return client.GetAllChatMids(true, true)
 	})
 	if err != nil {
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch all chat mids")
-		return
+		return nil, nil, nil, nil, nil
 	}
 
-	allMids := append(midsResp.MemberChatMids, midsResp.InvitedChatMids...)
-	if len(allMids) == 0 {
-		lc.setKnownMemberChatMIDs(nil)
+	if len(midsResp.MemberChatMids) == 0 && len(midsResp.InvitedChatMids) == 0 {
+		lc.setKnownMemberChatMIDs(nil, fetchedAt)
+		return client, nil, nil, nil, nil
+	}
+	memberChatMids := lc.setKnownMemberChatMIDs(midsResp.MemberChatMids, fetchedAt)
+
+	bridge := lc.UserLogin.Bridge
+	seen := make(map[string]struct{}, len(midsResp.MemberChatMids)+len(midsResp.InvitedChatMids))
+	var existingActive, missingActive, dormant []string
+	classifyActive := func(mid string) {
+		existingPortal, _ := bridge.GetExistingPortalByKey(ctx, networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID})
+		if portalHasMatrixRoom(existingPortal) {
+			existingActive = append(existingActive, mid)
+		} else {
+			missingActive = append(missingActive, mid)
+		}
+	}
+	for _, mid := range midsResp.MemberChatMids {
+		if mid == "" {
+			continue
+		}
+		if _, isMember := memberChatMids[mid]; !isMember {
+			continue
+		}
+		if _, dup := seen[mid]; dup {
+			continue
+		}
+		seen[mid] = struct{}{}
+		if activeKnown && activeMap != nil {
+			if _, isActive := activeMap[mid]; isActive {
+				classifyActive(mid)
+			} else {
+				dormant = append(dormant, mid)
+			}
+		} else {
+			classifyActive(mid)
+		}
+	}
+	for _, mid := range midsResp.InvitedChatMids {
+		if mid == "" || lc.wasSelfLeftSince(mid, fetchedAt) {
+			continue
+		}
+		if _, dup := seen[mid]; dup {
+			continue
+		}
+		seen[mid] = struct{}{}
+		classifyActive(mid)
+	}
+	return client, memberChatMids, existingActive, missingActive, dormant
+}
+
+type chatOpGenKey struct {
+	chat   uint64
+	resync uint64
+}
+
+type groupResyncJob struct {
+	chatMid            string
+	portalKey          networkid.PortalKey
+	deliveredID        string
+	isMemberChat       bool
+	createPortal       bool
+	gen                chatOpGenKey
+	fetchedAt          time.Time
+	info               *bridgev2.ChatInfo
+	checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
+	lastSeen           string
+}
+
+func (lc *LineClient) bumpChatOpGen(chatMid string) {
+	if !isChatMID(chatMid) {
 		return
 	}
-	lc.setKnownMemberChatMIDs(midsResp.MemberChatMids)
-	memberChatMids := make(map[string]struct{}, len(midsResp.MemberChatMids))
-	for _, mid := range midsResp.MemberChatMids {
-		memberChatMids[mid] = struct{}{}
+	lc.cacheMu.Lock()
+	if lc.chatOpGen == nil {
+		lc.chatOpGen = make(map[string]uint64)
 	}
-	var pendingPortalCreates []*bridgev2.Portal
+	lc.chatOpGen[chatMid]++
+	lc.cacheMu.Unlock()
+}
+
+func (lc *LineClient) bumpChatResyncGen() {
+	lc.cacheMu.Lock()
+	lc.chatOpResyncGen++
+	lc.cacheMu.Unlock()
+}
+
+func (lc *LineClient) chatOpGenSnapshot(chatMid string) chatOpGenKey {
+	lc.cacheMu.Lock()
+	snap := chatOpGenKey{
+		chat:   lc.chatOpGen[chatMid],
+		resync: lc.chatOpResyncGen,
+	}
+	lc.cacheMu.Unlock()
+	return snap
+}
+
+func (lc *LineClient) refreshStaleGroupJob(ctx context.Context, job groupResyncJob, activeMap map[string]line.MessageBox, activeKnown bool) (groupResyncJob, bool) {
+	freshFetchedAt := time.Now()
+	freshGen := lc.chatOpGenSnapshot(job.chatMid)
+	_, chatsResp, err := callLineResult(lc, ctx, func(client *line.Client) (*line.GetChatsResponse, error) {
+		return client.GetChats([]string{job.chatMid}, true, true)
+	})
+	stillMember := lc.isKnownMemberChatMID(job.chatMid)
+	if ctx.Err() != nil {
+		return job, false
+	}
+	if err != nil {
+		if stillMember && !line.IsNotAMemberError(err) {
+			job.isMemberChat = true
+			return job, true
+		}
+		return job, false
+	}
+	if chatsResp == nil || len(chatsResp.Chats) == 0 {
+		return job, false
+	}
+	chat := chatsResp.Chats[0]
+	var isMember, isInvitee bool
+	if chat.Extra.GroupExtra != nil {
+		selfID := string(lc.UserLogin.ID)
+		isMember = chat.Extra.GroupExtra.MemberMids[lc.Mid] || chat.Extra.GroupExtra.MemberMids[selfID]
+		isInvitee = chat.Extra.GroupExtra.InviteeMids[lc.Mid] || chat.Extra.GroupExtra.InviteeMids[selfID]
+		memberMIDs := slices.AppendSeq(slices.Collect(maps.Keys(chat.Extra.GroupExtra.MemberMids)), maps.Keys(chat.Extra.GroupExtra.InviteeMids))
+		if err := lc.fetchContacts(ctx, memberMIDs); err != nil {
+			lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", job.chatMid).Msg("Failed to fetch contacts for refreshed chat")
+		}
+	}
+	if !isMember && !isInvitee {
+		if !stillMember {
+			return job, false
+		}
+		isMember = true
+	}
+	if isMember && !stillMember {
+		lc.cacheMu.Lock()
+		if leftAt, left := lc.recentSelfLeaves[job.chatMid]; left && !leftAt.Before(freshFetchedAt) {
+			lc.cacheMu.Unlock()
+			return job, false
+		}
+		if lc.knownMemberChatMIDs == nil {
+			lc.knownMemberChatMIDs = make(map[string]struct{})
+		}
+		lc.knownMemberChatMIDs[job.chatMid] = struct{}{}
+		if lc.recentSelfJoins == nil {
+			lc.recentSelfJoins = make(map[string]time.Time)
+		}
+		lc.recentSelfJoins[job.chatMid] = freshFetchedAt
+		lc.cacheMu.Unlock()
+	}
+	info := lc.chatToChatInfo(ctx, &chat, true)
+	if activeKnown && activeMap != nil {
+		if _, isActive := activeMap[job.chatMid]; !isActive {
+			info.CanBackfill = false
+		}
+	}
+	job.info = info
+	job.isMemberChat = isMember
+	job.createPortal = isMember || (info.MessageRequest != nil && *info.MessageRequest)
+	job.gen = freshGen
+	job.fetchedAt = freshFetchedAt
+	return job, true
+}
+
+func (lc *LineClient) syncGroupChatMIDs(ctx context.Context, client *line.Client, mids []string, memberChatMids map[string]struct{}, knownBoxes, activeMap map[string]line.MessageBox, activeKnown, paced bool) map[string]struct{} {
+	if len(mids) == 0 {
+		return nil
+	}
+	syncedGroups := make(map[string]struct{}, len(mids))
+	backfillEnabled := lc.backfillEnabled()
+	bridge := lc.UserLogin.Bridge
 
 	chunkSize := 20
-	for i := 0; i < len(allMids); i += chunkSize {
-		end := i + chunkSize
-		if end > len(allMids) {
-			end = len(allMids)
+	for i := 0; i < len(mids); i += chunkSize {
+		if ctx.Err() != nil {
+			return syncedGroups
 		}
-		batch := allMids[i:end]
+		end := i + chunkSize
+		if end > len(mids) {
+			end = len(mids)
+		}
+		batch := mids[i:end]
+		batchFetchedAt := time.Now()
+		batchGens := make(map[string]chatOpGenKey, len(batch))
+		for _, mid := range batch {
+			batchGens[mid] = lc.chatOpGenSnapshot(mid)
+		}
 		var chatsResp *line.GetChatsResponse
+		var err error
 		client, chatsResp, err = callLineResultUsing(lc, ctx, client, func(client *line.Client) (*line.GetChatsResponse, error) {
 			return client.GetChats(batch, true, true)
 		})
 		if err != nil {
-			lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch batch of chats")
+			bridge.Log.Warn().Err(err).Msg("Failed to fetch batch of chats")
 			continue
 		}
 		var memberMIDs []string
@@ -1380,7 +2187,7 @@ func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]l
 			}
 		}
 		if err := lc.fetchContacts(ctx, memberMIDs); err != nil {
-			lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch contacts for batch of chats")
+			bridge.Log.Warn().Err(err).Msg("Failed to fetch contacts for batch of chats")
 		}
 
 		existingPortals := make(map[string]*bridgev2.Portal, len(chatsResp.Chats))
@@ -1388,12 +2195,12 @@ func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]l
 		checkBoxSet := make(map[string]struct{}, len(chatsResp.Chats))
 		for _, chat := range chatsResp.Chats {
 			portalKey := networkid.PortalKey{ID: makePortalID(chat.ChatMid), Receiver: lc.UserLogin.ID}
-			existingPortal, err := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, portalKey)
+			existingPortal, err := bridge.GetExistingPortalByKey(ctx, portalKey)
 			if err != nil {
-				lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", chat.ChatMid).Msg("Failed to find existing group portal before sync")
+				bridge.Log.Warn().Err(err).Str("chat_mid", chat.ChatMid).Msg("Failed to find existing group portal before sync")
 			}
 			existingPortals[chat.ChatMid] = existingPortal
-			if existingPortal != nil && existingPortal.MXID != "" {
+			if portalHasMatrixRoom(existingPortal) {
 				continue
 			}
 			_, isMemberChat := memberChatMids[chat.ChatMid]
@@ -1401,8 +2208,8 @@ func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]l
 			if !isMemberChat && !knownDeleted {
 				continue
 			}
-			_, inActiveBoxes := activeBoxes[chat.ChatMid]
-			if activeBoxes == nil || !inActiveBoxes || knownDeleted {
+			_, inKnownBoxes := knownBoxes[chat.ChatMid]
+			if knownBoxes == nil || !inKnownBoxes || knownDeleted {
 				checkBoxMIDs = append(checkBoxMIDs, chat.ChatMid)
 				checkBoxSet[chat.ChatMid] = struct{}{}
 			}
@@ -1415,16 +2222,25 @@ func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]l
 				return client.GetMessageBoxesByIDsContext(ctx, checkBoxMIDs)
 			})
 			if checkedBoxesErr != nil {
-				lc.UserLogin.Bridge.Log.Warn().Err(checkedBoxesErr).Int("count", len(checkBoxMIDs)).Msg("Failed to fetch group message boxes before sync")
+				bridge.Log.Warn().Err(checkedBoxesErr).Int("count", len(checkBoxMIDs)).Msg("Failed to fetch group message boxes before sync")
 			} else if len(checkedBoxes) > 0 {
 				lc.saveMessageBoxRemovals(ctx, slices.Collect(maps.Values(checkedBoxes)))
 			}
 		}
 
+		batchJobs := make([]groupResyncJob, 0, len(chatsResp.Chats))
 		for _, chat := range chatsResp.Chats {
 			portalKey := networkid.PortalKey{ID: makePortalID(chat.ChatMid), Receiver: lc.UserLogin.ID}
 			existingPortal := existingPortals[chat.ChatMid]
-			if existingPortal == nil || existingPortal.MXID == "" {
+			deliveredID := ""
+			if box, ok := checkedBoxes[chat.ChatMid]; ok {
+				deliveredID = lastDeliveredMessageID(box)
+			} else if box, ok := knownBoxes[chat.ChatMid]; ok {
+				deliveredID = lastDeliveredMessageID(box)
+			} else if box, ok := activeMap[chat.ChatMid]; ok {
+				deliveredID = lastDeliveredMessageID(box)
+			}
+			if !portalHasMatrixRoom(existingPortal) {
 				if _, wasChecked := checkBoxSet[chat.ChatMid]; wasChecked {
 					if checkedBoxesErr != nil {
 						if lc.shouldSkipDeletedChat(chat.ChatMid, "") {
@@ -1443,71 +2259,210 @@ func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]l
 			}
 
 			info := lc.chatToChatInfo(ctx, &chat, true)
-			// Existing member groups must have their Matrix portal before prefetch/SSE can
-			// deliver messages. If the first message creates the portal, bridgev2 has to
-			// join the sender ghost on demand and Beeper shows that old membership as a
-			// fresh "joined the chat" event. Invited (not-yet-joined) chats are also
-			// created so the pending invite surfaces as a Request.
 			createPortal := info.MessageRequest != nil && *info.MessageRequest
 			_, isMemberChat := memberChatMids[chat.ChatMid]
 			if isMemberChat {
 				createPortal = true
 			}
-			if createPortal && isMemberChat && (existingPortal == nil || existingPortal.MXID == "") {
-				lc.stripRemoteMembersFromInitialChatInfo(info)
+			var checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
+			var lastSeen string
+			box, isActive := activeMap[chat.ChatMid]
+			if activeKnown && activeMap != nil && !isActive {
+				info.CanBackfill = false
 			}
-			lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
-				EventMeta: simplevent.EventMeta{
-					Type:         bridgev2.RemoteEventChatResync,
-					PortalKey:    portalKey,
-					CreatePortal: createPortal,
-					Timestamp:    time.Now(),
-				},
-				ChatInfo: info,
-			})
-			if createPortal {
-				portal, err := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, portalKey)
-				if err != nil {
-					lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", chat.ChatMid).Msg("Failed to find group portal after queueing create")
-				} else if portal != nil && portal.MXID == "" {
-					pendingPortalCreates = append(pendingPortalCreates, portal)
+			if backfillEnabled && isActive && !lc.isUserBlocked(chat.ChatMid) {
+				activeDeliveredID := lastDeliveredMessageID(box)
+				if !((box.LastRemovedMessageID != "" && messageBoxRemoved(box)) || lc.shouldSkipDeletedChat(chat.ChatMid, activeDeliveredID)) {
+					delivered := messageIDValue(activeDeliveredID)
+					if delivered != nil && delivered.Sign() > 0 {
+						checkNeedsBackfill = lc.messageBoxNeedsBackfill(*box.LastDeliveredMessageID)
+						lastSeen = box.LastSeenMessageID
+					}
 				}
 			}
+			batchJobs = append(batchJobs, groupResyncJob{
+				chatMid:            chat.ChatMid,
+				portalKey:          portalKey,
+				deliveredID:        deliveredID,
+				isMemberChat:       isMemberChat,
+				createPortal:       createPortal,
+				gen:                batchGens[chat.ChatMid],
+				fetchedAt:          batchFetchedAt,
+				info:               info,
+				checkNeedsBackfill: checkNeedsBackfill,
+				lastSeen:           lastSeen,
+			})
+		}
+
+		var syncedMu sync.Mutex
+		handleJob := func(job groupResyncJob) {
+			if job.isMemberChat && !lc.isKnownMemberChatMID(job.chatMid) {
+				return
+			}
+			if lc.chatOpGenSnapshot(job.chatMid) != job.gen {
+				var ok bool
+				job, ok = lc.refreshStaleGroupJob(ctx, job, activeMap, activeKnown)
+				if !ok {
+					return
+				}
+			}
+			if job.isMemberChat && !lc.isKnownMemberChatMID(job.chatMid) {
+				return
+			}
+			existingPortal, _ := bridge.GetExistingPortalByKey(ctx, job.portalKey)
+			if !portalHasMatrixRoom(existingPortal) && lc.shouldSkipDeletedChat(job.chatMid, job.deliveredID) {
+				return
+			}
+			shouldCreate := func() bool {
+				if lc.shouldSkipDeletedChat(job.chatMid, job.deliveredID) {
+					return false
+				}
+				if lc.chatOpGenSnapshot(job.chatMid).resync != job.gen.resync {
+					return false
+				}
+				if job.isMemberChat {
+					return lc.isKnownMemberChatMID(job.chatMid)
+				}
+				return lc.isKnownMemberChatMID(job.chatMid) || !lc.wasSelfLeftSince(job.chatMid, job.fetchedAt)
+			}
+			evt := &simplevent.ChatResync{
+				EventMeta: simplevent.EventMeta{
+					Type:         bridgev2.RemoteEventChatResync,
+					PortalKey:    job.portalKey,
+					CreatePortal: job.createPortal,
+					Timestamp:    time.Now(),
+				},
+				GetChatInfoFunc: func(_ context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+					hasRoom := portal != nil && portal.MXID != ""
+					if lc.chatOpGenSnapshot(job.chatMid) != job.gen && hasRoom {
+						return nil, nil
+					}
+					info := *job.info
+					if hasRoom {
+						info.UserLocal = nil
+					} else if job.createPortal && (job.isMemberChat || lc.isKnownMemberChatMID(job.chatMid)) {
+						info.MessageRequest = ptr.Ptr(false)
+						lc.stripRemoteMembersFromInitialChatInfo(&info)
+					}
+					return &info, nil
+				},
+				CheckNeedsBackfillFunc: job.checkNeedsBackfill,
+			}
+			if paced {
+				if !lc.queuePacedChatResync(ctx, evt, shouldCreate) {
+					return
+				}
+			} else {
+				bridge.QueueRemoteEvent(lc.UserLogin, &guardedChatResync{
+					ChatResync:   evt,
+					shouldCreate: shouldCreate,
+				})
+			}
+			syncedMu.Lock()
+			syncedGroups[job.chatMid] = struct{}{}
+			syncedMu.Unlock()
+			if job.checkNeedsBackfill != nil {
+				lc.queueCatchUpReadReceipt(job.chatMid, job.lastSeen)
+			}
+		}
+		if paced {
+			runWorkers(ctx, startupChatSyncConcurrency, lc.connectorSyncSem(), batchJobs, handleJob)
+		} else {
+			for _, job := range batchJobs {
+				if ctx.Err() != nil {
+					return syncedGroups
+				}
+				handleJob(job)
+			}
 		}
 	}
-
-	lc.waitForGroupPortalCreates(ctx, pendingPortalCreates)
+	return syncedGroups
 }
 
-func (lc *LineClient) waitForGroupPortalCreates(ctx context.Context, portals []*bridgev2.Portal) {
-	if len(portals) == 0 {
-		return
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, groupPortalCreateWait)
-	defer cancel()
-	for _, portal := range portals {
-		if portal == nil || portal.MXID != "" || portal.RoomCreated.IsSet() {
-			continue
-		}
-		if err := portal.RoomCreated.Wait(waitCtx); err != nil {
-			lc.UserLogin.Bridge.Log.Warn().
-				Err(err).
-				Object("portal_key", portal.PortalKey).
-				Msg("Timed out waiting for startup group portal creation")
-			return
-		}
-	}
-}
-
-func (lc *LineClient) setKnownMemberChatMIDs(mids []string) {
+func (lc *LineClient) setKnownMemberChatMIDs(mids []string, fetchedAt time.Time) map[string]struct{} {
 	lc.cacheMu.Lock()
 	defer lc.cacheMu.Unlock()
-	lc.knownMemberChatMIDs = make(map[string]struct{}, len(mids))
-	for _, mid := range mids {
-		if isChatMID(mid) {
-			lc.knownMemberChatMIDs[mid] = struct{}{}
+	now := time.Now()
+	for mid, leftAt := range lc.recentSelfLeaves {
+		if now.Sub(leftAt) > recentSelfLeaveTTL {
+			delete(lc.recentSelfLeaves, mid)
 		}
 	}
+	for mid, joinedAt := range lc.recentSelfJoins {
+		if now.Sub(joinedAt) > recentSelfLeaveTTL {
+			delete(lc.recentSelfJoins, mid)
+		}
+	}
+	next := make(map[string]struct{}, len(mids)+len(lc.recentSelfJoins))
+	for _, mid := range mids {
+		if !isChatMID(mid) {
+			continue
+		}
+		if leftAt, left := lc.recentSelfLeaves[mid]; left && !leftAt.Before(fetchedAt) {
+			continue
+		}
+		next[mid] = struct{}{}
+	}
+	for mid, joinedAt := range lc.recentSelfJoins {
+		if isChatMID(mid) && !joinedAt.Before(fetchedAt) {
+			next[mid] = struct{}{}
+		}
+	}
+	lc.knownMemberChatMIDs = next
+	return maps.Clone(next)
+}
+
+func (lc *LineClient) wasSelfLeftSince(chatMid string, since time.Time) bool {
+	lc.cacheMu.Lock()
+	leftAt, left := lc.recentSelfLeaves[chatMid]
+	lc.cacheMu.Unlock()
+	return left && !leftAt.Before(since)
+}
+
+func (lc *LineClient) recordSelfLeave(chatMid string) {
+	lc.cacheMu.Lock()
+	delete(lc.groupMemberCache, chatMid)
+	delete(lc.knownMemberChatMIDs, chatMid)
+	delete(lc.recentSelfJoins, chatMid)
+	if isChatMID(chatMid) {
+		if lc.recentSelfLeaves == nil {
+			lc.recentSelfLeaves = make(map[string]time.Time)
+		}
+		lc.recentSelfLeaves[chatMid] = time.Now()
+		if lc.chatOpGen == nil {
+			lc.chatOpGen = make(map[string]uint64)
+		}
+		lc.chatOpGen[chatMid]++
+	}
+	lc.cacheMu.Unlock()
+}
+
+func (lc *LineClient) clearSelfLeave(chatMid string) {
+	if !isChatMID(chatMid) {
+		return
+	}
+	lc.cacheMu.Lock()
+	delete(lc.recentSelfLeaves, chatMid)
+	if lc.recentSelfJoins == nil {
+		lc.recentSelfJoins = make(map[string]time.Time)
+	}
+	lc.recentSelfJoins[chatMid] = time.Now()
+	if lc.knownMemberChatMIDs == nil {
+		lc.knownMemberChatMIDs = make(map[string]struct{})
+	}
+	lc.knownMemberChatMIDs[chatMid] = struct{}{}
+	if lc.chatOpGen == nil {
+		lc.chatOpGen = make(map[string]uint64)
+	}
+	lc.chatOpGen[chatMid]++
+	lc.cacheMu.Unlock()
+}
+
+func (lc *LineClient) isKnownMemberChatMID(mid string) bool {
+	lc.cacheMu.Lock()
+	defer lc.cacheMu.Unlock()
+	_, ok := lc.knownMemberChatMIDs[mid]
+	return ok
 }
 
 func (lc *LineClient) getKnownMemberChatMIDs() []string {
@@ -2352,6 +3307,7 @@ func (lc *LineClient) pollLoopFrom(ctx context.Context, localRev int64) {
 }
 
 func (lc *LineClient) resyncSkippedOperations(ctx context.Context, reason string) {
+	lc.bumpChatResyncGen()
 	newlyUnblocked, err := lc.refreshBlockedContacts(ctx)
 	if err != nil {
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Str("reason", reason).Msg("Failed to refresh blocked contacts during resync")
@@ -2359,25 +3315,12 @@ func (lc *LineClient) resyncSkippedOperations(ctx context.Context, reason string
 	for _, mid := range newlyUnblocked {
 		lc.queueUnblockedDMRestore(ctx, mid, reason)
 	}
-	if lc.backfillEnabled() {
-		// Fetch boxes first so pre-sync removals are recorded before group portals are created,
-		// then queue group portals before catch-up resyncs.
-		boxes, activeMap, ok := lc.fetchSyncMessageBoxes(ctx, false)
-		lc.syncChatsNow(ctx, activeMap)
-		if ok {
-			lc.processMessageBoxes(ctx, boxes, activeMap)
-			lc.wg.Add(1)
-			go func() {
-				defer lc.wg.Done()
-				lc.prefetchMessageBoxes(ctx, boxes)
-			}()
-		}
+	if ctx.Err() != nil {
 		return
 	}
-	lc.wg.Add(3)
-	go lc.syncChats(ctx)
-	go lc.syncDMChats(ctx)
-	go lc.prefetchMessages(ctx)
+	bgWork := lc.prepareStartupSync(ctx, !lc.backfillEnabled())
+	bgWork.prefetchActive = true
+	lc.scheduleBackgroundSync(ctx, bgWork)
 }
 
 // handleReceiveAuthProbe checks Talk auth independently of SSE activity. The
@@ -2575,6 +3518,11 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 				Msg("Ignoring malformed notified member removal")
 			return
 		}
+		if lc.isOwnMID(op.Param3) {
+			lc.recordSelfLeave(op.Param1)
+		} else {
+			lc.bumpChatOpGen(op.Param1)
+		}
 		lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, removal)
 
 	case OpNotifiedLeaveChat:
@@ -2592,6 +3540,7 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 		lc.handleMemberLeave(op.Param1, op.Param3)
 
 	case OpAcceptChatInvitation:
+		lc.clearSelfLeave(op.Param1)
 		lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
 				Type:      bridgev2.RemoteEventChatResync,
@@ -2601,6 +3550,7 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 		})
 
 	case OpRejectChatInvitation:
+		lc.recordSelfLeave(op.Param1)
 		if lc.consumeSentReqSeq(op.ReqSeq) {
 			return
 		}
@@ -2613,9 +3563,11 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 		})
 
 	case OpInviteIntoChat, OpNotifiedInviteIntoChat:
+		lc.bumpChatOpGen(op.Param1)
 		lc.handleInvite(ctx, op.Param1, OperationType(op.Type))
 
 	case OpChatUpdate, OpChatUpdate2:
+		lc.bumpChatOpGen(op.Param1)
 		lc.UserLogin.Bridge.Log.Info().Str("chat_mid", op.Param1).Int("op_type", op.Type).Msg("Received chat update operation")
 		lc.wg.Add(1)
 		go func() {
@@ -2813,22 +3765,35 @@ func (lc *LineClient) refreshContact(ctx context.Context, mid string) {
 	}
 	dmType := database.RoomTypeDM
 	portalKey := networkid.PortalKey{ID: makePortalID(mid), Receiver: lc.UserLogin.ID}
-	dmInfo := &bridgev2.ChatInfo{
-		Type:   &dmType,
-		Name:   &name,
-		Avatar: lc.avatarFromPicturePath(contact.PicturePath),
+	existingPortal, _ := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, portalKey)
+	if portalHasMatrixRoom(existingPortal) {
+		muteOnlyOnCreate := lc.UserLogin.Bridge.Config != nil && lc.UserLogin.Bridge.Config.MuteOnlyOnCreate
+		lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventChatResync,
+				PortalKey: portalKey,
+				Timestamp: time.Now(),
+			},
+			GetChatInfoFunc: func(infoCtx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+				dmInfo := &bridgev2.ChatInfo{
+					Type: &dmType,
+				}
+				if lc.isOwnMID(mid) || (portal != nil && portal.NameIsCustom) {
+					dmInfo.Name = &name
+					dmInfo.Avatar = lc.avatarFromPicturePath(contact.PicturePath)
+				}
+				if contact.HasSettings && !muteOnlyOnCreate && portal != nil {
+					if meta, ok := portal.Metadata.(*PortalMetadata); ok && meta.NativeMuted != contact.NotificationDisabled() {
+						lc.setNativeMute(infoCtx, dmInfo, mid, contact.NotificationDisabled())
+					}
+				}
+				if dmInfo.Name == nil && dmInfo.Avatar == nil && dmInfo.UserLocal == nil && dmInfo.ExtraUpdates == nil {
+					return nil, nil
+				}
+				return dmInfo, nil
+			},
+		})
 	}
-	if contact.HasSettings {
-		lc.setNativeMute(ctx, dmInfo, mid, contact.NotificationDisabled())
-	}
-	lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
-		EventMeta: simplevent.EventMeta{
-			Type:      bridgev2.RemoteEventChatResync,
-			PortalKey: portalKey,
-			Timestamp: time.Now(),
-		},
-		ChatInfo: dmInfo,
-	})
 	lc.refreshGroupsForContact(ctx, mid)
 }
 
@@ -3115,9 +4080,7 @@ func (lc *LineClient) handleSelfLeave(chatMid string) {
 
 func (lc *LineClient) handleSelfLeaveWithSender(chatMid string, changeSender bridgev2.EventSender) {
 	lc.forgetActiveMessageBox(chatMid, nil)
-	lc.cacheMu.Lock()
-	delete(lc.groupMemberCache, chatMid)
-	lc.cacheMu.Unlock()
+	lc.recordSelfLeave(chatMid)
 	lc.emitMemberChangeWithSender(
 		chatMid,
 		string(lc.UserLogin.ID),
@@ -3168,6 +4131,7 @@ func (lc *LineClient) handleMemberLeaveWithSender(chatMid, leaverMid string, cha
 		lc.handleSelfLeaveWithSender(chatMid, changeSender)
 		return
 	}
+	lc.bumpChatOpGen(chatMid)
 	lc.removeGroupMemberFromCache(chatMid, leaverMid)
 	lc.emitMemberChangeWithSender(chatMid, leaverMid, event.MembershipLeave, time.Now(), changeSender)
 }
@@ -3176,6 +4140,11 @@ func (lc *LineClient) handleMemberJoin(chatMid, joinerMid string) {
 	lower := strings.ToLower(chatMid)
 	if !strings.HasPrefix(lower, "c") && !strings.HasPrefix(lower, "r") {
 		return
+	}
+	if lc.isOwnMID(joinerMid) {
+		lc.clearSelfLeave(chatMid)
+	} else {
+		lc.bumpChatOpGen(chatMid)
 	}
 	lc.addGroupMembersToCache(chatMid, joinerMid)
 	lc.emitMemberChange(chatMid, joinerMid, event.MembershipJoin, time.Now())
@@ -3406,6 +4375,14 @@ func (lc *LineClient) makeSystemMessageEvent(op line.Operation) (*simplevent.Cha
 
 func (lc *LineClient) handleSystemMessage(op line.Operation) bool {
 	systemEvent, handled := lc.makeSystemMessageEvent(op)
+	if handled && op.Message != nil {
+		locKey := op.Message.ContentMetadata["LOC_KEY"]
+		if lc.isOwnMID(op.Message.From) && (locKey == "C_MJ" || locKey == "A_MJ" || locKey == "A_MC") {
+			lc.clearSelfLeave(op.Message.To)
+		} else {
+			lc.bumpChatOpGen(op.Message.To)
+		}
+	}
 	if systemEvent != nil {
 		lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, systemEvent)
 	} else if !handled && op.Message != nil {

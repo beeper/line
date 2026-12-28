@@ -36,6 +36,15 @@ type LineConnector struct {
 	br              *bridgev2.Bridge
 	loginFinalizeMu sync.Mutex
 	directMedia     atomic.Bool
+	syncSemOnce     sync.Once
+	syncSem         chan struct{}
+}
+
+func (lc *LineConnector) chatSyncSem() chan struct{} {
+	lc.syncSemOnce.Do(func() {
+		lc.syncSem = make(chan struct{}, startupChatSyncConcurrency)
+	})
+	return lc.syncSem
 }
 
 var _ bridgev2.NetworkConnector = (*LineConnector)(nil)
