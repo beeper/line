@@ -976,7 +976,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			lc.UserLogin.Bridge.Log.Warn().Err(errPeer).
 				Str("chat_mid", portalMid).
 				Msg("Failed to renegotiate the receiver key after LINE rejected it")
-		} else if !line.IsE2EEUnavailable(err) {
+		} else {
 			lc.UserLogin.Bridge.Log.Warn().Err(err).
 				Str("chat_mid", portalMid).
 				Int("content_type", contentType).
@@ -986,19 +986,6 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				Int("negotiated_spec_version", renegKey.specVersion).
 				Ints("allowed_types", renegKey.allowedTypes).
 				Msg("LINE rejected DM E2EE send and renegotiation returned unchanged key parameters")
-		}
-		if err != nil && !plainText && errPeer == nil && line.IsE2EEUnavailable(err) {
-			lc.markPeerNoE2EE(portalMid)
-			lc.UserLogin.Bridge.Log.Warn().Err(err).
-				Str("chat_mid", portalMid).
-				Int("content_type", contentType).
-				Int("sent_peer_key_id", sentPeerKey).
-				Int("negotiated_peer_key_id", renegKey.raw).
-				Int("sent_spec_version", sentSpecVersion).
-				Int("negotiated_spec_version", renegKey.specVersion).
-				Ints("allowed_types", renegKey.allowedTypes).
-				Msg("LINE rejected E2EE for this chat, falling back to plain text")
-			retryPlainText()
 		}
 	}
 
