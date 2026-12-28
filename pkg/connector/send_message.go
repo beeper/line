@@ -313,6 +313,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 	var plainMediaData []byte // raw media data to upload after sending
 	var plainThumbData []byte // raw thumbnail data to upload after sending
 
+	// Save original data in case E2EE fails and we fall back to plain.
 	var originalMediaData []byte
 	var originalThumbData []byte
 	var plainImageContentInfo string
@@ -422,6 +423,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				contentMetadata["MEDIA_CONTENT_INFO"] = string(mediaInfoJSON)
 			}
 		} else {
+			// E2EE: encrypt, upload to OBS first, send with OID
 			originalMediaData = data
 			if isGroup {
 				if thumbData, _, _, tErr := generateThumbnail(data); tErr == nil {
@@ -974,7 +976,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			lc.UserLogin.Bridge.Log.Warn().Err(errPeer).
 				Str("chat_mid", portalMid).
 				Msg("Failed to renegotiate the receiver key after LINE rejected it")
-		} else {
+		} else if !line.IsE2EEUnavailable(err) {
 			lc.UserLogin.Bridge.Log.Warn().Err(err).
 				Str("chat_mid", portalMid).
 				Int("content_type", contentType).
@@ -984,6 +986,19 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				Int("negotiated_spec_version", renegKey.specVersion).
 				Ints("allowed_types", renegKey.allowedTypes).
 				Msg("LINE rejected DM E2EE send and renegotiation returned unchanged key parameters")
+		}
+		if err != nil && !plainText && errPeer == nil && line.IsE2EEUnavailable(err) {
+			lc.markPeerNoE2EE(portalMid)
+			lc.UserLogin.Bridge.Log.Warn().Err(err).
+				Str("chat_mid", portalMid).
+				Int("content_type", contentType).
+				Int("sent_peer_key_id", sentPeerKey).
+				Int("negotiated_peer_key_id", renegKey.raw).
+				Int("sent_spec_version", sentSpecVersion).
+				Int("negotiated_spec_version", renegKey.specVersion).
+				Ints("allowed_types", renegKey.allowedTypes).
+				Msg("LINE rejected E2EE for this chat, falling back to plain text")
+			retryPlainText()
 		}
 	}
 

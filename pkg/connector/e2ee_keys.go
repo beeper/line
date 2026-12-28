@@ -234,12 +234,7 @@ func (lc *LineClient) ensurePeerKeyInfo(ctx context.Context, mid string) (peerKe
 	if err != nil {
 		// Cache negative result so we don't keep hitting the API
 		if line.IsNoUsableE2EEPublicKey(err) {
-			lc.cacheMu.Lock()
-			if lc.peerKeys == nil {
-				lc.peerKeys = make(map[string]peerKeyInfo)
-			}
-			lc.peerKeys[mid] = peerKeyInfo{noE2EE: true, checkedAt: time.Now()}
-			lc.cacheMu.Unlock()
+			lc.markPeerNoE2EE(mid)
 			lc.UserLogin.Bridge.Log.Info().Str("peer", mid).Msg("Peer has Letter Sealing disabled, will send plain text")
 		}
 		return peerKeyInfo{}, err
@@ -286,6 +281,15 @@ func (lc *LineClient) clearPeerNoE2EE(mid string) {
 		return
 	}
 	lc.cacheMu.Unlock()
+}
+
+func (lc *LineClient) markPeerNoE2EE(mid string) {
+	lc.cacheMu.Lock()
+	defer lc.cacheMu.Unlock()
+	if lc.peerKeys == nil {
+		lc.peerKeys = make(map[string]peerKeyInfo)
+	}
+	lc.peerKeys[mid] = peerKeyInfo{noE2EE: true, checkedAt: time.Now()}
 }
 
 // isGroupNoE2EE checks if a group is cached as having no E2EE shared key.

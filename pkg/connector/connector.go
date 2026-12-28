@@ -201,7 +201,7 @@ func (lc *LineConnector) CreateLogin(ctx context.Context, user *bridgev2.User, f
 	if flowID != LoginFlowIDEmail {
 		return nil, bridgev2.ErrInvalidLoginFlowID
 	}
-	return &LineEmailLogin{User: user, finalizeMu: &lc.loginFinalizeMu, qrEnabled: lc.Config.QRLogin}, nil
+	return &LineEmailLogin{User: user, finalizeMu: &lc.loginFinalizeMu}, nil
 }
 
 type LineEmailLogin struct {
@@ -215,8 +215,6 @@ type LineEmailLogin struct {
 
 	ExistingMetadata *UserLoginMetadata
 	ExistingLogin    *bridgev2.UserLogin
-	qrEnabled        bool
-	qrLogin          *LineQRLogin
 
 	pollResult    chan *line.LoginResult
 	pollErr       chan error
@@ -279,15 +277,8 @@ func (ll *LineEmailLogin) StartWithOverride(ctx context.Context, override *bridg
 	ll.ExistingLogin = override
 
 	if ll.Email == "" || ll.Password == "" {
-		if ll.qrEnabled {
-			ll.Email, ll.Password = "", ""
-			ll.mu.Lock()
-			ll.qrLogin = &LineQRLogin{login: ll}
-			qrLogin := ll.qrLogin
-			ll.mu.Unlock()
-			return qrLogin.StartWithOverride(ctx, override)
-		}
-		return ll.loginLocalErrorStep(msgErrorNoStoredCredentials.Message()), nil
+		ll.Email, ll.Password, ll.Certificate = "", "", ""
+		return ll.Start(ctx)
 	}
 	hasUsableKeys := e2ee.HasUsableExportedKeys(meta.ExportedKeyMap)
 	if meta.ForceFullE2EELogin || (!meta.NoE2EE && !hasUsableKeys) {
@@ -311,12 +302,6 @@ func (ll *LineEmailLogin) StartWithOverride(ctx context.Context, override *bridg
 }
 
 func (ll *LineEmailLogin) SubmitUserInput(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
-	ll.mu.Lock()
-	qrLogin := ll.qrLogin
-	ll.mu.Unlock()
-	if qrLogin != nil {
-		return qrLogin.SubmitUserInput(ctx, input)
-	}
 	if ll.Verifier != "" {
 		return ll.Wait(ctx)
 	}
@@ -603,10 +588,6 @@ func (ll *LineEmailLogin) loginCredentials(ctx context.Context, certificate stri
 
 func (ll *LineEmailLogin) Wait(ctx context.Context) (*bridgev2.LoginStep, error) {
 	ll.mu.Lock()
-	if qrLogin := ll.qrLogin; qrLogin != nil {
-		ll.mu.Unlock()
-		return qrLogin.Wait(ctx)
-	}
 	verifier, awaitingPIN := ll.Verifier, ll.AwaitingPIN
 	resultCh, errCh := ll.pollResult, ll.pollErr
 	var done <-chan struct{}
@@ -664,12 +645,19 @@ func (ll *LineEmailLogin) handleLoginResponse(ctx context.Context, res *line.Log
 
 	if (res.Type == 3 || res.Type == 0) && res.Verifier != "" {
 		instructions := msgStepWaitVerificationInstructions.Message()
-		pin := res.Pin
-		if res.PinCode != "" {
-			pin = res.PinCode
+		displayAndWait := &bridgev2.LoginDisplayAndWaitParams{
+			Type: bridgev2.LoginDisplayTypeNothing,
+		}
+		pin := strings.TrimSpace(res.PinCode)
+		if pin == "" {
+			pin = strings.TrimSpace(res.Pin)
 		}
 		if pin != "" {
-			instructions = msgStepWaitVerificationPINInstructions.Render(l10n.Params{"pin": pin})
+			instructions = msgStepQRPINInstructions.Message()
+			displayAndWait = &bridgev2.LoginDisplayAndWaitParams{
+				Type: bridgev2.LoginDisplayTypeCode,
+				Data: pin,
+			}
 		}
 
 		// Start polling in background immediately so it's running while the user enters the PIN
@@ -721,12 +709,10 @@ func (ll *LineEmailLogin) handleLoginResponse(ctx context.Context, res *line.Log
 		ll.mu.Unlock()
 
 		return &bridgev2.LoginStep{
-			Type:         bridgev2.LoginStepTypeDisplayAndWait,
-			StepID:       "dev.highest.matrix.line.wait_verification",
-			Instructions: instructions,
-			DisplayAndWaitParams: &bridgev2.LoginDisplayAndWaitParams{
-				Type: bridgev2.LoginDisplayTypeNothing,
-			},
+			Type:                 bridgev2.LoginStepTypeDisplayAndWait,
+			StepID:               "dev.highest.matrix.line.wait_verification",
+			Instructions:         instructions,
+			DisplayAndWaitParams: displayAndWait,
 		}, nil
 	}
 
@@ -1043,10 +1029,9 @@ func (ll *LineEmailLogin) retryEmailLoginWithoutCertificate(ctx context.Context,
 		return nil, err, true
 	}
 	ll.mu.Lock()
-	usingQR := ll.qrLogin != nil
 	usedCertificate := ll.Certificate != ""
 	email, password := ll.Email, ll.Password
-	if !usedCertificate || usingQR || email == "" || password == "" {
+	if !usedCertificate || email == "" || password == "" {
 		ll.mu.Unlock()
 		return nil, nil, false
 	}
@@ -1077,10 +1062,7 @@ func (ll *LineEmailLogin) restartLoginForNewE2EEKey(ctx context.Context, current
 	if err := ll.ExistingLogin.Save(ctx); err != nil {
 		ll.User.Bridge.Log.Warn().Err(err).Msg("Login: failed to save LINE E2EE reconnect requirement")
 	}
-	ll.mu.Lock()
-	usingQR := ll.qrLogin != nil
-	ll.mu.Unlock()
-	if !usedCertificate || usingQR || ll.Email == "" || ll.Password == "" {
+	if !usedCertificate || ll.Email == "" || ll.Password == "" {
 		return nil, ErrLoginE2EEKeysChanged
 	}
 	res, err := ll.loginCredentials(ctx, "")
@@ -1138,15 +1120,9 @@ func (ll *LineEmailLogin) Cancel() {
 		ll.attemptCancel()
 	}
 	attempt := ll.attempt
-	qrLogin := ll.qrLogin
 	ll.mu.Unlock()
 	if attempt != nil {
 		attempt.Close()
 	}
 	ll.legyHTTP().CloseIdleConnections()
-	if qrLogin != nil {
-		if email := qrLogin.emailLogin(); email != nil {
-			email.Cancel()
-		}
-	}
 }
