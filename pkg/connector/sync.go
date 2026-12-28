@@ -290,7 +290,7 @@ func (lc *LineClient) syncMessageBoxes(ctx context.Context) ([]line.MessageBox, 
 	if !ok {
 		return nil, false
 	}
-	lc.processMessageBoxes(ctx, allBoxes, activeMap)
+	lc.processMessageBoxes(ctx, allBoxes, activeMap, nil)
 	return allBoxes, true
 }
 
@@ -346,7 +346,7 @@ func (lc *LineClient) fetchSyncMessageBoxes(ctx context.Context, includeDormant 
 	return allBoxes, messageBoxMap(activeBoxes), true
 }
 
-func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []line.MessageBox, activeBoxes map[string]line.MessageBox) {
+func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []line.MessageBox, activeBoxes map[string]line.MessageBox, syncedGroups map[string]struct{}) {
 	backfillEnabled := lc.backfillEnabled()
 	type dmResync struct {
 		mid                string
@@ -381,6 +381,9 @@ func (lc *LineClient) processMessageBoxes(ctx context.Context, messageBoxes []li
 			checkNeedsBackfill = lc.messageBoxNeedsBackfill(*box.LastDeliveredMessageID)
 		}
 		if isChatMID(mid) {
+			if _, alreadySynced := syncedGroups[mid]; alreadySynced {
+				continue
+			}
 			if checkNeedsBackfill != nil {
 				lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
 					EventMeta: simplevent.EventMeta{
@@ -1337,18 +1340,22 @@ func (lc *LineClient) syncChats(ctx context.Context) {
 }
 
 func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]line.MessageBox) {
+	lc.syncChatsWithBackfill(ctx, activeBoxes, nil)
+}
+
+func (lc *LineClient) syncChatsWithBackfill(ctx context.Context, knownBoxes, backfillBoxes map[string]line.MessageBox) map[string]struct{} {
 	client, midsResp, err := callLineResult(lc, ctx, func(client *line.Client) (*line.GetAllChatMidsResponse, error) {
 		return client.GetAllChatMids(true, true)
 	})
 	if err != nil {
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to fetch all chat mids")
-		return
+		return nil
 	}
 
 	allMids := append(midsResp.MemberChatMids, midsResp.InvitedChatMids...)
 	if len(allMids) == 0 {
 		lc.setKnownMemberChatMIDs(nil)
-		return
+		return nil
 	}
 	lc.setKnownMemberChatMIDs(midsResp.MemberChatMids)
 	memberChatMids := make(map[string]struct{}, len(midsResp.MemberChatMids))
@@ -1356,6 +1363,8 @@ func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]l
 		memberChatMids[mid] = struct{}{}
 	}
 	var pendingPortalCreates []*bridgev2.Portal
+	syncedGroups := make(map[string]struct{}, len(allMids))
+	backfillEnabled := lc.backfillEnabled()
 
 	chunkSize := 20
 	for i := 0; i < len(allMids); i += chunkSize {
@@ -1401,8 +1410,8 @@ func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]l
 			if !isMemberChat && !knownDeleted {
 				continue
 			}
-			_, inActiveBoxes := activeBoxes[chat.ChatMid]
-			if activeBoxes == nil || !inActiveBoxes || knownDeleted {
+			_, inKnownBoxes := knownBoxes[chat.ChatMid]
+			if knownBoxes == nil || !inKnownBoxes || knownDeleted {
 				checkBoxMIDs = append(checkBoxMIDs, chat.ChatMid)
 				checkBoxSet[chat.ChatMid] = struct{}{}
 			}
@@ -1456,6 +1465,20 @@ func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]l
 			if createPortal && isMemberChat && (existingPortal == nil || existingPortal.MXID == "") {
 				lc.stripRemoteMembersFromInitialChatInfo(info)
 			}
+			var checkNeedsBackfill func(context.Context, *database.Message) (bool, error)
+			var lastSeen string
+			if backfillEnabled && backfillBoxes != nil && !lc.isUserBlocked(chat.ChatMid) {
+				if box, ok := backfillBoxes[chat.ChatMid]; ok {
+					deliveredID := lastDeliveredMessageID(box)
+					if !((box.LastRemovedMessageID != "" && messageBoxRemoved(box)) || lc.shouldSkipDeletedChat(chat.ChatMid, deliveredID)) {
+						delivered := messageIDValue(deliveredID)
+						if delivered != nil && delivered.Sign() > 0 {
+							checkNeedsBackfill = lc.messageBoxNeedsBackfill(*box.LastDeliveredMessageID)
+							lastSeen = box.LastSeenMessageID
+						}
+					}
+				}
+			}
 			lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatResync{
 				EventMeta: simplevent.EventMeta{
 					Type:         bridgev2.RemoteEventChatResync,
@@ -1463,8 +1486,13 @@ func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]l
 					CreatePortal: createPortal,
 					Timestamp:    time.Now(),
 				},
-				ChatInfo: info,
+				ChatInfo:               info,
+				CheckNeedsBackfillFunc: checkNeedsBackfill,
 			})
+			if checkNeedsBackfill != nil {
+				lc.queueCatchUpReadReceipt(chat.ChatMid, lastSeen)
+			}
+			syncedGroups[chat.ChatMid] = struct{}{}
 			if createPortal {
 				portal, err := lc.UserLogin.Bridge.GetExistingPortalByKey(ctx, portalKey)
 				if err != nil {
@@ -1477,6 +1505,7 @@ func (lc *LineClient) syncChatsNow(ctx context.Context, activeBoxes map[string]l
 	}
 
 	lc.waitForGroupPortalCreates(ctx, pendingPortalCreates)
+	return syncedGroups
 }
 
 func (lc *LineClient) waitForGroupPortalCreates(ctx context.Context, portals []*bridgev2.Portal) {
@@ -2363,9 +2392,13 @@ func (lc *LineClient) resyncSkippedOperations(ctx context.Context, reason string
 		// Fetch boxes first so pre-sync removals are recorded before group portals are created,
 		// then queue group portals before catch-up resyncs.
 		boxes, activeMap, ok := lc.fetchSyncMessageBoxes(ctx, false)
-		lc.syncChatsNow(ctx, activeMap)
+		var backfillBoxes map[string]line.MessageBox
 		if ok {
-			lc.processMessageBoxes(ctx, boxes, activeMap)
+			backfillBoxes = activeMap
+		}
+		syncedGroups := lc.syncChatsWithBackfill(ctx, activeMap, backfillBoxes)
+		if ok {
+			lc.processMessageBoxes(ctx, boxes, activeMap, syncedGroups)
 			lc.wg.Add(1)
 			go func() {
 				defer lc.wg.Done()

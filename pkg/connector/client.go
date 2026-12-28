@@ -959,17 +959,21 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 	if boxesOK {
 		knownBoxes = messageBoxMap(allBoxes)
 	}
-	lc.syncChatsNow(ctx, knownBoxes)
+	var backfillBoxes map[string]line.MessageBox
+	if boxesOK && lc.backfillEnabled() {
+		backfillBoxes = activeMap
+	}
+	syncedGroups := lc.syncChatsWithBackfill(ctx, knownBoxes, backfillBoxes)
 	if lc.backfillEnabled() {
 		if boxesOK {
-			lc.processMessageBoxes(ctx, allBoxes, activeMap)
+			lc.processMessageBoxes(ctx, allBoxes, activeMap, syncedGroups)
 		}
 	} else {
 		if boxesOK {
 			lc.wg.Add(1)
 			go func() {
 				defer lc.wg.Done()
-				lc.processMessageBoxes(ctx, allBoxes, activeMap)
+				lc.processMessageBoxes(ctx, allBoxes, activeMap, syncedGroups)
 			}()
 		}
 		lc.wg.Add(1)
