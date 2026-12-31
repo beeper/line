@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -387,6 +388,28 @@ func (lc *LineClient) encryptVideoData(plainData []byte) ([]byte, string, error)
 	return result, keyMaterialB64, nil
 }
 
+func scaleThumbnailDimensions(width, height, maxDim int) (int, int) {
+	if width <= 0 || height <= 0 || maxDim <= 0 {
+		return 0, 0
+	}
+	if width <= maxDim && height <= maxDim {
+		return width, height
+	}
+	if width > height {
+		return maxDim, max(1, (height*maxDim)/width)
+	}
+	return max(1, (width*maxDim)/height), maxDim
+}
+
+func imageThumbnailDimensions(imageData []byte) (int, int, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(imageData))
+	if err != nil {
+		return 0, 0, fmt.Errorf("failed to decode image config: %w", err)
+	}
+	w, h := scaleThumbnailDimensions(cfg.Width, cfg.Height, 1280)
+	return w, h, nil
+}
+
 func generateThumbnail(imageData []byte) ([]byte, int, int, error) {
 	img, _, err := image.Decode(bytes.NewReader(imageData))
 	if err != nil {
@@ -397,19 +420,7 @@ func generateThumbnail(imageData []byte) ([]byte, int, int, error) {
 	width := bounds.Dx()
 	height := bounds.Dy()
 
-	maxDim := 1280
-	newWidth := width
-	newHeight := height
-
-	if width > maxDim || height > maxDim {
-		if width > height {
-			newWidth = maxDim
-			newHeight = (height * maxDim) / width
-		} else {
-			newHeight = maxDim
-			newWidth = (width * maxDim) / height
-		}
-	}
+	newWidth, newHeight := scaleThumbnailDimensions(width, height, 1280)
 
 	var thumbnail image.Image
 	if newWidth != width || newHeight != height {
@@ -535,34 +546,42 @@ const (
 
 var errSendVideoAsFile = errors.New("video must be sent to LINE as a file")
 
-// prepareLineVideo returns the video to send to LINE and its duration in milliseconds, 0 if unknown.
-func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([]byte, int, error) {
-	var durationMS int
+// prepareLineVideo returns the video to send to LINE, its duration in milliseconds (0 if unknown), and its display dimensions.
+func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([]byte, int, int, int, error) {
+	var durationMS, width, height int
 	if info != nil {
 		durationMS = info.Duration
+		width = info.Width
+		height = info.Height
 	}
 	if int64(durationMS) > maxLineVideoDuration.Milliseconds() {
-		return nil, 0, fmt.Errorf("%w: duration exceeds %s", errSendVideoAsFile, maxLineVideoDuration)
+		return nil, 0, 0, 0, fmt.Errorf("%w: duration exceeds %s", errSendVideoAsFile, maxLineVideoDuration)
 	}
 	ctx, cancel := context.WithTimeout(ctx, maxLineVideoConvertTime)
 	defer cancel()
-	probed, hasVideo, playable, probedMS, formatName := probeLineVideo(ctx, data)
+	probed, hasVideo, playable, probedMS, probedW, probedH, rotated, formatName := probeLineVideo(ctx, data)
 	if probed && !hasVideo {
-		return nil, 0, fmt.Errorf("%w: no video stream", errSendVideoAsFile)
+		return nil, 0, 0, 0, fmt.Errorf("%w: no video stream", errSendVideoAsFile)
 	}
 	if probedMS > 0 {
 		durationMS = probedMS
 	}
+	if probedW > 0 && probedH > 0 {
+		if !rotated && width > 0 && height > 0 && (width > height) != (probedW > probedH) && probedW != probedH {
+			probedW, probedH = probedH, probedW
+		}
+		width, height = probedW, probedH
+	}
 	if int64(durationMS) > maxLineVideoDuration.Milliseconds() {
-		return nil, 0, fmt.Errorf("%w: duration exceeds %s", errSendVideoAsFile, maxLineVideoDuration)
+		return nil, 0, 0, 0, fmt.Errorf("%w: duration exceeds %s", errSendVideoAsFile, maxLineVideoDuration)
 	}
 	// Without ffprobe an MP4 keeps the old passthrough instead of every video becoming a file.
 	if playable || (!probed && len(data) >= 12 && string(data[4:8]) == "ftyp") {
-		return data, durationMS, nil
+		return data, durationMS, width, height, nil
 	}
 	mimeType := http.DetectContentType(data)
 	if len(data) > maxLineVideoConvertSize || !ffmpeg.Supported() {
-		return nil, 0, fmt.Errorf("%w: not converting %d byte %s", errSendVideoAsFile, len(data), mimeType)
+		return nil, 0, 0, 0, fmt.Errorf("%w: not converting %d byte %s", errSendVideoAsFile, len(data), mimeType)
 	}
 	// ffprobe's detected format covers containers that content sniffing can't identify (mov, 3gp, mpegts, flv).
 	demuxer, _, _ := strings.Cut(formatName, ",")
@@ -570,7 +589,7 @@ func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([
 		demuxer = ffmpeg.DemuxerFromMime(mimeType)
 	}
 	if demuxer == "" {
-		return nil, 0, fmt.Errorf("%w: no demuxer for %s", errSendVideoAsFile, mimeType)
+		return nil, 0, 0, 0, fmt.Errorf("%w: no demuxer for %s", errSendVideoAsFile, mimeType)
 	}
 	converted, err := ffmpeg.ConvertBytes(ctx, data, ".mp4", []string{"-threads", "2", "-f", demuxer}, []string{
 		"-pix_fmt", "yuv420p", "-c:v", "h264", "-preset", "veryfast", "-b:v", "2M", "-c:a", "aac", "-threads", "2",
@@ -578,36 +597,41 @@ func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([
 		"scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease,crop='floor(in_w/2)*2:floor(in_h/2)*2'",
 	}, "") // An empty mime keeps the input path from colliding with the .mp4 output, -f is passed explicitly instead.
 	if err != nil {
-		return nil, 0, fmt.Errorf("%w: converting %s to mp4: %w", errSendVideoAsFile, mimeType, err)
+		return nil, 0, 0, 0, fmt.Errorf("%w: converting %s to mp4: %w", errSendVideoAsFile, mimeType, err)
 	}
-	if durationMS <= 0 {
-		_, _, _, durationMS, _ = probeLineVideo(ctx, converted)
+	_, _, _, convMS, convW, convH, _, _ := probeLineVideo(ctx, converted)
+	if durationMS <= 0 && convMS > 0 {
+		durationMS = convMS
 		if int64(durationMS) > maxLineVideoDuration.Milliseconds() {
-			return nil, 0, fmt.Errorf("%w: duration exceeds %s", errSendVideoAsFile, maxLineVideoDuration)
+			return nil, 0, 0, 0, fmt.Errorf("%w: duration exceeds %s", errSendVideoAsFile, maxLineVideoDuration)
 		}
 	}
-	return converted, durationMS, nil
+	if convW > 0 && convH > 0 {
+		width, height = convW, convH
+	}
+	return converted, durationMS, width, height, nil
 }
 
-// probeLineVideo reports whether ffprobe read the file, whether it has a video stream, whether LINE can play it as is, its duration in milliseconds, and the ffprobe format name.
-func probeLineVideo(ctx context.Context, data []byte) (bool, bool, bool, int, string) {
+// probeLineVideo reports whether ffprobe read the file, whether it has a video stream, whether LINE can play it as is, its duration in milliseconds, its display dimensions, whether stream rotation metadata was applied, and the ffprobe format name.
+func probeLineVideo(ctx context.Context, data []byte) (bool, bool, bool, int, int, int, bool, string) {
 	if !ffmpeg.ProbeSupported() {
-		return false, false, false, 0, ""
+		return false, false, false, 0, 0, 0, false, ""
 	}
 	dir, cleanup, err := ffmpeg.CreateTempDirFunc(ctx, "line-video-probe")
 	if err != nil {
-		return false, false, false, 0, ""
+		return false, false, false, 0, 0, 0, false, ""
 	}
 	defer cleanup()
 	inputPath := filepath.Join(dir, "input")
 	if err = os.WriteFile(inputPath, data, 0o640); err != nil {
-		return false, false, false, 0, ""
+		return false, false, false, 0, 0, 0, false, ""
 	}
 	probe, err := ffmpeg.Probe(ctx, inputPath)
 	if err != nil || probe.Format == nil {
-		return false, false, false, 0, ""
+		return false, false, false, 0, 0, 0, false, ""
 	}
-	var durationMS int
+	var durationMS, width, height int
+	var rotated bool
 	if seconds := probe.Format.Duration; seconds > maxLineVideoDuration.Seconds() {
 		durationMS = int(maxLineVideoDuration.Milliseconds()) + 1000
 	} else if seconds > 0 {
@@ -623,9 +647,21 @@ func probeLineVideo(ctx context.Context, data []byte) (bool, bool, bool, int, st
 		case "video":
 			hasVideo = true
 			playable = playable && stream.CodecName == "h264" && (stream.PixFmt == "yuv420p" || stream.PixFmt == "yuvj420p")
+			if width == 0 && height == 0 && stream.Width > 0 && stream.Height > 0 {
+				w, h := stream.Width, stream.Height
+				if raw := strings.TrimSpace(stream.Tags["rotate"]); raw != "" {
+					if rot, err := strconv.Atoi(raw); err == nil {
+						rotated = true
+						if rot%180 != 0 {
+							w, h = h, w
+						}
+					}
+				}
+				width, height = w, h
+			}
 		case "audio":
 			playable = playable && (stream.CodecName == "aac" || stream.CodecName == "mp3")
 		}
 	}
-	return true, hasVideo, playable && hasVideo, durationMS, probe.Format.FormatName
+	return true, hasVideo, playable && hasVideo, durationMS, width, height, rotated, probe.Format.FormatName
 }
