@@ -17,6 +17,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -612,6 +613,33 @@ func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([
 	return converted, durationMS, width, height, nil
 }
 
+func probeStreamDisplayRotation(ctx context.Context, path string, streamIndex int) (int, bool) {
+	if ffmpeg.ProbeOverride != nil {
+		return 0, false
+	}
+	out, err := exec.CommandContext(
+		ctx,
+		"ffprobe",
+		"-hide_banner",
+		"-loglevel", "error",
+		"-select_streams", strconv.Itoa(streamIndex),
+		"-show_entries", "stream_side_data=rotation",
+		"-of", "default=nw=1:nk=1",
+		path,
+	).Output()
+	if err != nil {
+		return 0, false
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if raw := strings.TrimSpace(line); raw != "" {
+			if rot, err := strconv.ParseFloat(raw, 64); err == nil {
+				return int(math.Round(rot)), true
+			}
+		}
+	}
+	return 0, false
+}
+
 // probeLineVideo reports whether ffprobe read the file, whether it has a video stream, whether LINE can play it as is, its duration in milliseconds, its display dimensions, whether stream rotation metadata was applied, and the ffprobe format name.
 func probeLineVideo(ctx context.Context, data []byte) (bool, bool, bool, int, int, int, bool, string) {
 	if !ffmpeg.ProbeSupported() {
@@ -650,11 +678,16 @@ func probeLineVideo(ctx context.Context, data []byte) (bool, bool, bool, int, in
 			if width == 0 && height == 0 && stream.Width > 0 && stream.Height > 0 {
 				w, h := stream.Width, stream.Height
 				if raw := strings.TrimSpace(stream.Tags["rotate"]); raw != "" {
-					if rot, err := strconv.Atoi(raw); err == nil {
+					if rot, err := strconv.ParseFloat(raw, 64); err == nil {
 						rotated = true
-						if rot%180 != 0 {
+						if int(math.Round(rot))%180 != 0 {
 							w, h = h, w
 						}
+					}
+				} else if rot, ok := probeStreamDisplayRotation(ctx, inputPath, stream.Index); ok {
+					rotated = true
+					if rot%180 != 0 {
+						w, h = h, w
 					}
 				}
 				width, height = w, h
