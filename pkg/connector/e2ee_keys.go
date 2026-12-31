@@ -366,8 +366,7 @@ func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Mes
 		lc.UserLogin.Bridge.Log.Warn().Err(err1).Msg("Failed to decode sender key ID")
 		return
 	}
-	myRaw, _, errMy := lc.E2EE.MyKeyIDs()
-	if errMy != nil {
+	if _, _, errMy := lc.E2EE.MyKeyIDs(); errMy != nil {
 		lc.UserLogin.Bridge.Log.Warn().Err(errMy).Msg("Failed to get own key IDs")
 		return
 	}
@@ -396,17 +395,14 @@ func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Mes
 	}
 	peerRaw := senderKeyID
 	peerMid := msg.From
-	// Treat the message as self-sent if the sender key is any of OUR devices'
-	// keys (the user's keychain shares private keys across devices). myRaw
-	// only points to the latest one, so we must check the full set.
-	if lc.E2EE.IsMyKey(senderKeyID) {
+	if lc.isOwnMid(msg.From) {
 		peerRaw = receiverKeyID
 		peerMid = msg.To
 	}
-	if peerRaw == 0 || peerRaw == myRaw {
+	if peerRaw == 0 || peerMid == "" || (lc.isOwnMid(peerMid) && lc.E2EE.IsMyKey(peerRaw)) {
 		return
 	}
-	if lc.E2EE.HasPeerPublicKey(peerRaw) {
+	if lc.E2EE.HasMemberPublicKey(peerMid, peerRaw) {
 		return
 	}
 	lc.UserLogin.Bridge.Log.Debug().Int("peer_key_id", peerRaw).Str("peer_mid", peerMid).Msg("Fetching peer public key for decrypt")

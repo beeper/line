@@ -53,7 +53,6 @@ type Manager struct {
 	peerPublic     map[int]string // raw key id -> public key b64
 	memberPublic   map[peerKeyRef]string
 	keyByRawID     map[int]int    // raw key id -> runner key id
-	channelByPair  map[string]int // privRaw/peerRaw -> channelId
 	sequence       map[string]int // portal/chat id -> seq
 
 	// groupKeys maps chatMid -> groupKeyId -> e2eeKeyId (unwrapped group private key, runner ID)
@@ -101,7 +100,6 @@ func NewManagerWithRunner(r *gen.Runner) *Manager {
 		peerPublic:           make(map[int]string),
 		memberPublic:         make(map[peerKeyRef]string),
 		keyByRawID:           make(map[int]int),
-		channelByPair:        make(map[string]int),
 		sequence:             make(map[string]int),
 		groupKeys:            make(map[string]map[int]int),
 		groupSessionChannels: make(map[string]map[int]map[peerKeyRef]int),
@@ -128,7 +126,6 @@ func (m *Manager) Close() {
 	m.peerPublic = nil
 	m.memberPublic = nil
 	m.keyByRawID = nil
-	m.channelByPair = nil
 	m.sequence = nil
 	m.groupKeys = nil
 	m.groupSessionChannels = nil
@@ -330,7 +327,7 @@ func (m *Manager) EncryptMessageV2(chatID, from string, myKeyID int, peerPubKeyB
 // This is required for media messages.
 // Falls back to V1 encryption if V2 fails (some clients like iOS still use V1).
 func (m *Manager) EncryptMessageV2Raw(chatID, from string, myKeyID int, peerPubKeyB64 string, senderKeyID, receiverKeyID, contentType int, payloadJSON []byte) ([]string, error) {
-	chanID, seq, err := m.ensureChannelForEncrypt(chatID, myKeyID, senderKeyID, receiverKeyID, peerPubKeyB64)
+	chanID, seq, err := m.ensureChannelForEncrypt(chatID, from, myKeyID, senderKeyID, receiverKeyID, peerPubKeyB64)
 	if err != nil {
 		return nil, err
 	}
@@ -397,61 +394,51 @@ func (m *Manager) encryptV1Chunks(chanID, senderKeyID, receiverKeyID int, payloa
 	return chunks, nil
 }
 
-func (m *Manager) ensureChannelForEncrypt(chatID string, myKeyID, senderKeyID, receiverKeyID int, peerPubKeyB64 string) (int, int, error) {
+func (m *Manager) ensureChannelForEncrypt(chatID, from string, myKeyID, senderKeyID, receiverKeyID int, peerPubKeyB64 string) (int, int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.errLocked(); err != nil {
 		return 0, 0, err
 	}
-	myRaw := m.myRawKeyID
-	myRunnerKey := myKeyID
-	if myRunnerKey == 0 {
-		myRunnerKey = m.myKeyID
-	}
-	peerPub := m.peerPublic
-	keyByRaw := m.keyByRawID
-	seqMap := m.sequence
 
-	var privRaw, pubRaw, privKeyID int
-	if senderKeyID == myRaw {
-		privRaw, pubRaw, privKeyID = senderKeyID, receiverKeyID, myRunnerKey
-	} else if receiverKeyID == myRaw {
-		privRaw, pubRaw, privKeyID = receiverKeyID, senderKeyID, myRunnerKey
-	} else if id, ok := keyByRaw[senderKeyID]; ok {
-		privRaw, pubRaw, privKeyID = senderKeyID, receiverKeyID, id
-	} else if id, ok := keyByRaw[receiverKeyID]; ok {
-		privRaw, pubRaw, privKeyID = receiverKeyID, senderKeyID, id
+	privKeyID := 0
+	if senderKeyID == m.myRawKeyID && m.myRawKeyID != 0 {
+		privKeyID = myKeyID
+		if privKeyID == 0 {
+			privKeyID = m.myKeyID
+		}
+	} else if id, ok := m.keyByRawID[senderKeyID]; ok {
+		privKeyID = id
 	} else {
 		return 0, 0, fmt.Errorf("no matching private key for senderKeyID=%d receiverKeyID=%d", senderKeyID, receiverKeyID)
 	}
 
 	pubKey := peerPubKeyB64
 	if pubKey == "" {
-		pubKey = peerPub[pubRaw]
+		pubKey = m.memberPublic[peerKeyRef{chatID, receiverKeyID}]
+	}
+	if pubKey == "" && (chatID == "" || chatID == from) {
+		pubKey = m.peerPublic[receiverKeyID]
 	}
 	if pubKey == "" {
-		return 0, 0, fmt.Errorf("missing peer public key for raw id %d", pubRaw)
+		return 0, 0, fmt.Errorf("missing peer public key for raw id %d", receiverKeyID)
 	}
 
 	normalized, err := gen.NormalizePeerPublicKeyB64(pubKey)
 	if err != nil {
 		return 0, 0, err
 	}
-	m.peerPublic[pubRaw] = normalized
-
-	pairKey := fmt.Sprintf("%d|%d", privRaw, pubRaw)
-	chanID, ok := m.channelByPair[pairKey]
-	if !ok {
-		created, err := m.runner.ChannelCreate(privKeyID, pubKey)
-		if err != nil {
-			return 0, 0, err
-		}
-		chanID = created
-		m.channelByPair[pairKey] = chanID
+	if chatID != "" {
+		m.memberPublic[peerKeyRef{chatID, receiverKeyID}] = normalized
 	}
 
-	seq := seqMap[chatID] + 1 // start at 1 like extension?
-	seqMap[chatID] = seq
+	chanID, err := m.runner.ChannelCreate(privKeyID, normalized)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	seq := m.sequence[chatID] + 1
+	m.sequence[chatID] = seq
 
 	return chanID, seq, nil
 }
@@ -492,7 +479,12 @@ func (m *Manager) DecryptMessageV2(msg *line.Message, fromMe bool) (string, erro
 	if err != nil {
 		return "", err
 	}
-	chanID, err := m.channelFromKeyIDs(senderKeyID, receiverKeyID, fromMe)
+	peerMid := msg.From
+	if fromMe {
+		peerMid = msg.To
+	}
+	selfChat := msg.From != "" && msg.From == msg.To
+	chanID, err := m.channelFromKeyIDs(peerMid, senderKeyID, receiverKeyID, fromMe, selfChat)
 	if err != nil {
 		return "", err
 	}
@@ -996,17 +988,6 @@ func (m *Manager) SetGroupKeyError(chatMid string, groupKeyID int, err error, ge
 	m.groupKeyErrors[groupKeyRef{chatMid, groupKeyID}] = err
 }
 
-func (m *Manager) HasPeerPublicKey(rawKeyID int) bool {
-	m.mu.Lock()
-	if err := m.errLocked(); err != nil {
-		m.mu.Unlock()
-		return false
-	}
-	defer m.mu.Unlock()
-	_, ok := m.peerPublic[rawKeyID]
-	return ok
-}
-
 func (m *Manager) HasMemberPublicKey(mid string, rawKeyID int) bool {
 	m.mu.Lock()
 	if err := m.errLocked(); err != nil {
@@ -1055,12 +1036,11 @@ func (m *Manager) RegisterPeerPublicKey(mid string, rawKeyID int, pubB64 string)
 		return
 	}
 	defer m.mu.Unlock()
-	if _, own := m.keyByRawID[rawKeyID]; mid == "" || !own {
+	if mid == "" {
 		m.peerPublic[rawKeyID] = normalized
+		return
 	}
-	if mid != "" {
-		m.memberPublic[peerKeyRef{mid, rawKeyID}] = normalized
-	}
+	m.memberPublic[peerKeyRef{mid, rawKeyID}] = normalized
 }
 
 func (m *Manager) RegisterUnwrappedKey(rawKeyID, runnerKeyID int) {
@@ -1073,59 +1053,37 @@ func (m *Manager) RegisterUnwrappedKey(rawKeyID, runnerKeyID int) {
 	m.keyByRawID[rawKeyID] = runnerKeyID
 }
 
-func (m *Manager) channelFromKeyIDs(senderKeyID, receiverKeyID int, fromMe bool) (int, error) {
+func (m *Manager) channelFromKeyIDs(peerMid string, senderKeyID, receiverKeyID int, fromMe, selfChat bool) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.errLocked(); err != nil {
 		return 0, err
 	}
-	myRaw := m.myRawKeyID
-	myKeyID := m.myKeyID
-	peerPub := m.peerPublic
-	keyByRaw := m.keyByRawID
 
-	// Determine which side is the users's
-	var privRaw, pubRaw, privKeyID int
-	if senderKeyID == myRaw {
+	privRaw, pubRaw := receiverKeyID, senderKeyID
+	if fromMe {
 		privRaw, pubRaw = senderKeyID, receiverKeyID
-		privKeyID = myKeyID
-	} else if receiverKeyID == myRaw {
-		privRaw, pubRaw = receiverKeyID, senderKeyID
-		privKeyID = myKeyID
-	} else if id, ok := keyByRaw[senderKeyID]; ok {
-		privRaw, pubRaw = senderKeyID, receiverKeyID
-		privKeyID = id
-	} else if id, ok := keyByRaw[receiverKeyID]; ok {
-		privRaw, pubRaw = receiverKeyID, senderKeyID
-		privKeyID = id
-	} else if fromMe {
-		return 0, &MissingOwnKeyError{KeyID: senderKeyID}
-	} else {
-		if _, ok := peerPub[senderKeyID]; ok {
-			return 0, &MissingOwnKeyError{KeyID: receiverKeyID}
-		}
-		if _, ok := peerPub[receiverKeyID]; ok {
-			return 0, &MissingOwnKeyError{KeyID: senderKeyID}
-		}
-		return 0, fmt.Errorf("no matching private key for senderKeyID=%d receiverKeyID=%d", senderKeyID, receiverKeyID)
 	}
 
-	pubB64, ok := peerPub[pubRaw]
+	privKeyID := 0
+	if privRaw == m.myRawKeyID && m.myRawKeyID != 0 {
+		privKeyID = m.myKeyID
+	} else if id, ok := m.keyByRawID[privRaw]; ok {
+		privKeyID = id
+	}
+	if privKeyID == 0 {
+		return 0, &MissingOwnKeyError{KeyID: privRaw}
+	}
+
+	pubB64, ok := m.memberPublic[peerKeyRef{peerMid, pubRaw}]
+	if !ok && (peerMid == "" || selfChat) {
+		pubB64, ok = m.peerPublic[pubRaw]
+	}
 	if !ok {
 		return 0, fmt.Errorf("missing peer public key for raw id %d", pubRaw)
 	}
 
-	pairKey := fmt.Sprintf("%d|%d", privRaw, pubRaw)
-	if id, ok := m.channelByPair[pairKey]; ok {
-		return id, nil
-	}
-
-	chanID, err := m.runner.ChannelCreate(privKeyID, pubB64)
-	if err != nil {
-		return 0, err
-	}
-	m.channelByPair[pairKey] = chanID
-	return chanID, nil
+	return m.runner.ChannelCreate(privKeyID, pubB64)
 }
 
 func DecodeKeyID(b64 string) (int, error) {

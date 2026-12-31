@@ -29,6 +29,7 @@ func TestV1WireHeaderUsesV1DecryptWithoutMetadata(t *testing.T) {
 	m.myRawKeyID = myRaw
 	m.myPublicB64 = myPub
 	m.peerPublic[myRaw] = myPub
+	m.memberPublic[peerKeyRef{"u-sender", myRaw}] = myPub
 	m.keyByRawID[myRaw] = myKey
 	channel, err := m.runner.ChannelCreate(myKey, myPub)
 	if err != nil {
@@ -123,11 +124,11 @@ func TestUnwrapGroupSharedKeyReturnsMissingOwnPrivateKey(t *testing.T) {
 
 func TestChannelFromKeyIDsReturnsMissingOwnPrivateKeyWhenPeerKeyKnown(t *testing.T) {
 	manager := &Manager{
-		peerPublic: map[int]string{1513671: "peer-public-key"},
-		keyByRawID: map[int]int{},
+		memberPublic: map[peerKeyRef]string{{mid: "u-peer", rawKeyID: 1513671}: "peer-public-key"},
+		keyByRawID:   map[int]int{},
 	}
 
-	_, err := manager.channelFromKeyIDs(1513671, 5920082, false)
+	_, err := manager.channelFromKeyIDs("u-peer", 1513671, 5920082, false, false)
 	if !errors.Is(err, ErrMissingOwnPrivateKey) {
 		t.Fatalf("err = %v, want ErrMissingOwnPrivateKey", err)
 	}
