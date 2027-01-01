@@ -37,17 +37,20 @@ const (
 )
 
 type LineConnector struct {
-	Config                    Config
-	br                        *bridgev2.Bridge
-	loginFinalizeMu           sync.Mutex
-	directMedia               atomic.Bool
-	avatarSemOnce             sync.Once
-	avatarSem                 chan struct{}
-	missingAvatarsSaveLock    sync.Mutex
-	missingAvatarsLock        sync.Mutex
-	missingAvatars            map[string]int64
-	missingAvatarsLoaded      bool
-	missingAvatarsLoadRetryAt time.Time
+	Config                             Config
+	br                                 *bridgev2.Bridge
+	loginFinalizeMu                    sync.Mutex
+	directMedia                        atomic.Bool
+	avatarSemOnce                      sync.Once
+	avatarSem                          chan struct{}
+	missingAvatarsSaveLock             sync.Mutex
+	missingAvatarsLock                 sync.Mutex
+	missingAvatars                     map[string]int64
+	missingAvatarsLoaded               bool
+	missingAvatarsDirty                bool
+	missingAvatarsPendingClears        map[string]struct{}
+	missingAvatarsPendingClearPrefixes map[string]struct{}
+	missingAvatarsLoadRetryAt          time.Time
 }
 
 func (lc *LineConnector) avatarDownloadSem() chan struct{} {
@@ -59,6 +62,18 @@ func (lc *LineConnector) avatarDownloadSem() chan struct{} {
 
 func (lc *LineConnector) hasKV() bool {
 	return lc != nil && lc.br != nil && lc.br.DB != nil && lc.br.DB.KV != nil
+}
+
+func (lc *LineConnector) isPendingClearLocked(key string) bool {
+	if _, cleared := lc.missingAvatarsPendingClears[key]; cleared {
+		return true
+	}
+	for prefix := range lc.missingAvatarsPendingClearPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (lc *LineConnector) loadMissingAvatarsSaveLocked(ctx context.Context) {
@@ -75,6 +90,9 @@ func (lc *LineConnector) loadMissingAvatarsSaveLocked(ctx context.Context) {
 			lc.missingAvatars = make(map[string]int64)
 		}
 		lc.missingAvatarsLoaded = true
+		lc.missingAvatarsDirty = false
+		lc.missingAvatarsPendingClears = nil
+		lc.missingAvatarsPendingClearPrefixes = nil
 		lc.missingAvatarsLock.Unlock()
 		return
 	}
@@ -92,12 +110,14 @@ func (lc *LineConnector) loadMissingAvatarsSaveLocked(ctx context.Context) {
 		_ = json.Unmarshal([]byte(raw), &saved)
 	}
 	lc.missingAvatarsLock.Lock()
-	defer lc.missingAvatarsLock.Unlock()
 	now := time.Now().Unix()
 	if lc.missingAvatars == nil {
 		lc.missingAvatars = make(map[string]int64, len(saved))
 	}
 	for k, exp := range saved {
+		if lc.isPendingClearLocked(k) {
+			continue
+		}
 		if exp > now && exp > lc.missingAvatars[k] {
 			lc.missingAvatars[k] = exp
 		}
@@ -105,6 +125,20 @@ func (lc *LineConnector) loadMissingAvatarsSaveLocked(ctx context.Context) {
 	lc.evictMissingAvatarsLocked(now, "")
 	lc.missingAvatarsLoaded = true
 	lc.missingAvatarsLoadRetryAt = time.Time{}
+	lc.missingAvatarsPendingClears = nil
+	lc.missingAvatarsPendingClearPrefixes = nil
+	var data []byte
+	if lc.missingAvatarsDirty {
+		data, _ = json.Marshal(lc.missingAvatars)
+		lc.missingAvatarsDirty = false
+	}
+	lc.missingAvatarsLock.Unlock()
+
+	if data != nil {
+		saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		lc.br.DB.KV.Set(saveCtx, missingAvatarsKVKey, string(data))
+		saveCancel()
+	}
 }
 
 func (lc *LineConnector) evictMissingAvatarsLocked(now int64, keepKey string) {
@@ -176,10 +210,13 @@ func (lc *LineConnector) markMissingAvatar(ctx context.Context, key string) {
 		return
 	}
 	lc.missingAvatars[key] = now + int64(missingAvatarTTL/time.Second)
+	delete(lc.missingAvatarsPendingClears, key)
 	lc.evictMissingAvatarsLocked(now, key)
 	var data []byte
 	if lc.missingAvatarsLoaded && lc.hasKV() {
 		data, _ = json.Marshal(lc.missingAvatars)
+	} else if !lc.missingAvatarsLoaded {
+		lc.missingAvatarsDirty = true
 	}
 	lc.missingAvatarsLock.Unlock()
 
@@ -208,13 +245,23 @@ func (lc *LineConnector) clearMissingAvatar(ctx context.Context, key string) {
 	lc.loadMissingAvatarsSaveLocked(ctx)
 
 	lc.missingAvatarsLock.Lock()
+	if !lc.missingAvatarsLoaded {
+		delete(lc.missingAvatars, key)
+		if lc.missingAvatarsPendingClears == nil {
+			lc.missingAvatarsPendingClears = make(map[string]struct{})
+		}
+		lc.missingAvatarsPendingClears[key] = struct{}{}
+		lc.missingAvatarsDirty = true
+		lc.missingAvatarsLock.Unlock()
+		return
+	}
 	if _, exists := lc.missingAvatars[key]; !exists {
 		lc.missingAvatarsLock.Unlock()
 		return
 	}
 	delete(lc.missingAvatars, key)
 	var data []byte
-	if lc.missingAvatarsLoaded && lc.hasKV() {
+	if lc.hasKV() {
 		data, _ = json.Marshal(lc.missingAvatars)
 	}
 	lc.missingAvatarsLock.Unlock()
@@ -242,8 +289,17 @@ func (lc *LineConnector) clearMissingAvatarPrefix(ctx context.Context, prefix st
 			removed = true
 		}
 	}
+	if !lc.missingAvatarsLoaded {
+		if lc.missingAvatarsPendingClearPrefixes == nil {
+			lc.missingAvatarsPendingClearPrefixes = make(map[string]struct{})
+		}
+		lc.missingAvatarsPendingClearPrefixes[prefix] = struct{}{}
+		lc.missingAvatarsDirty = true
+		lc.missingAvatarsLock.Unlock()
+		return
+	}
 	var data []byte
-	if removed && lc.missingAvatarsLoaded && lc.hasKV() {
+	if removed && lc.hasKV() {
 		data, _ = json.Marshal(lc.missingAvatars)
 	}
 	lc.missingAvatarsLock.Unlock()
