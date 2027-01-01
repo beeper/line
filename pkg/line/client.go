@@ -26,11 +26,13 @@ import (
 )
 
 const (
-	rpcClientTimeout      = 30 * time.Second
-	obsMaxRetries         = 5
-	albumPreviewChannelID = "1341209850"
-	albumPreviewTID       = "f482x482"
-	OBSBaseURL            = "https://obs.line-apps.com"
+	rpcClientTimeout       = 30 * time.Second
+	obsMaxRetries          = 5
+	albumPreviewChannelID  = "1341209850"
+	albumPreviewTID        = "f482x482"
+	OBSBaseURL             = "https://obs.line-apps.com"
+	AvatarHTTPTimeout      = 20 * time.Second
+	MaxAvatarDownloadBytes = 20 * 1024 * 1024
 )
 
 var (
@@ -432,6 +434,81 @@ func (c *Client) UploadChatPicture(ctx context.Context, chatMid string, data []b
 		return newHTTPError(resp.StatusCode, "uploadProfile failed (%d): %s", resp.StatusCode, string(respBody))
 	}
 	return nil
+}
+
+func IsOBSAvatarURL(rawURL string) bool {
+	if rawURL == "" || strings.ContainsAny(rawURL, "\\\r\n\t ") {
+		return false
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.User != nil || parsed.Path == "" || parsed.Path == "/" {
+		return false
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return false
+	}
+	obsBase, err := url.Parse(OBSBaseURL)
+	if err != nil {
+		return false
+	}
+	if port := parsed.Port(); port != "" && port != "443" {
+		return false
+	}
+	return strings.EqualFold(parsed.Hostname(), obsBase.Hostname())
+}
+
+func ChatPictureOBSURL(chatMid string) (string, error) {
+	if chatMid == "" {
+		return "", errors.New("chat MID is required")
+	}
+	return fmt.Sprintf("%s/r/talk/g/%s", OBSBaseURL, url.PathEscape(chatMid)), nil
+}
+
+func (c *Client) DownloadOBSPictureURLWithToken(ctx context.Context, requestURL, obsToken string) ([]byte, error) {
+	if !IsOBSAvatarURL(requestURL) {
+		return nil, errPublicMediaPolicy
+	}
+
+	httpClient := *c.obsHTTPClient()
+	if httpClient.Timeout == 0 || httpClient.Timeout > AvatarHTTPTimeout {
+		httpClient.Timeout = AvatarHTTPTimeout
+	}
+	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 || !IsOBSAvatarURL(req.URL.String()) {
+			return errPublicMediaPolicy
+		}
+		return nil
+	}
+
+	req, err := c.newOBSDownloadRequest(ctx, requestURL, obsToken, "")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("Cache-Control", "no-cache")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request failed: %w", err)
+	}
+	if resp.StatusCode == http.StatusOK {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxAvatarDownloadBytes+1))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("failed to read OBS response body: %w", readErr)
+		}
+		if int64(len(body)) > MaxAvatarDownloadBytes {
+			return nil, ErrOBSObjectTooLarge
+		}
+		return body, nil
+	}
+	obsMiss := resp.Header.Get("X-Obs-Debug-Id") != ""
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+		return nil, fmt.Errorf("%w: %w", ErrOBSObjectNotFound, newHTTPError(resp.StatusCode, "chat picture OBS download failed (status=%d obs_miss=%t)", resp.StatusCode, obsMiss))
+	}
+	return nil, newHTTPError(resp.StatusCode, "chat picture OBS download failed (status=%d obs_miss=%t)", resp.StatusCode, obsMiss)
 }
 
 func (c *Client) RefreshAccessToken(refreshToken string) (*TokenV3IssueResult, error) {
