@@ -1536,10 +1536,17 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		openBackfillCallID = string(backfillMsgs[openGroupCallIdx].ID)
 	}
 
+	// Mark a restored unblocked chat as read so the silent backfill doesn't
+	// leave a stale unread badge.
+	markRead := unblockState != nil || manualUnblockBackfill
+	if params.Forward && !markRead && len(backfillMsgs) > 0 {
+		markRead = lc.isBackfillRead(ctx, params.Portal, backfillMsgs)
+	}
+
 	var completeCallback func()
 	if unblockState != nil {
 		completeCallback = unblockState.complete
-	} else if params.Forward && !manualUnblockBackfill && len(backfillMsgs) > 0 {
+	} else if params.Forward && !markRead && len(backfillMsgs) > 0 {
 		ids := make([]networkid.MessageID, 0, len(backfillMsgs))
 		for _, msg := range backfillMsgs {
 			ids = append(ids, msg.ID)
@@ -1584,9 +1591,7 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		Cursor:           cursor,
 		HasMore:          hasMore,
 		CompleteCallback: completeCallback,
-		// Mark a restored unblocked chat as read so the silent backfill doesn't
-		// leave a stale unread badge.
-		MarkRead: unblockState != nil || manualUnblockBackfill,
+		MarkRead:         markRead,
 	}, nil
 }
 
