@@ -56,6 +56,7 @@ Based on the [mautrix-twilio](https://github.com/mautrix/twilio) bridge
 - [x] Message unsending/deletion
 - [x] Call notifications (voice and video, with duration)
 - [x] Leaving chats
+- [x] Changing your own display name and profile picture (`set-profile` command and provisioning API)
 
 ## Setup
 

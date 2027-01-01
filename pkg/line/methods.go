@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -153,6 +154,50 @@ func (c *Client) GetProfileContext(ctx context.Context) (*Profile, error) {
 		p.CreatedTimeMillis = strconv.FormatInt(ts, 10)
 	}
 	return p, nil
+}
+
+// ProfileAttribute values from LINE's TalkService (ProfileAttribute enum).
+const (
+	ProfileAttributeDisplayName = 2
+	ProfileAttributePicture     = 8
+)
+
+// UpdateProfileAttributesContext changes attributes of the logged-in user's
+// own profile through TalkService.updateProfileAttributes:
+//
+//	updateProfileAttributes(1: i32 reqSeq, 2: UpdateProfileAttributesRequest request)
+//	UpdateProfileAttributesRequest { 1: map<ProfileAttribute(i32), ProfileContent> }
+//	ProfileContent { 1: string value, 2: map<string, string> meta }
+func (c *Client) UpdateProfileAttributesContext(ctx context.Context, reqSeq int64, attributes map[int]string) error {
+	if len(attributes) == 0 {
+		return errors.New("no profile attributes to update")
+	}
+	keys := make([]int, 0, len(attributes))
+	for attr := range attributes {
+		keys = append(keys, attr)
+	}
+	slices.Sort(keys)
+	entries := make([]thrift.MapEntry, 0, len(keys))
+	for _, attr := range keys {
+		entries = append(entries, thrift.MapEntry{
+			Key: int32(attr),
+			Value: []thrift.Field{
+				{ID: 1, Type: thrift.TypeString, Value: attributes[attr]},
+				{ID: 2, Type: thrift.TypeMap, Value: thrift.Map{KeyType: thrift.TypeString, ValType: thrift.TypeString}},
+			},
+		})
+	}
+	_, err := c.callTalk(
+		ctx,
+		"updateProfileAttributes",
+		thrift.Field{ID: 1, Type: thrift.TypeI32, Value: int32(reqSeq)},
+		thrift.Field{ID: 2, Type: thrift.TypeStruct, Value: []thrift.Field{{
+			ID:    1,
+			Type:  thrift.TypeMap,
+			Value: thrift.Map{KeyType: thrift.TypeI32, ValType: thrift.TypeStruct, Entries: entries},
+		}}},
+	)
+	return err
 }
 
 func (c *Client) GetEncryptedIdentityV3() (*EncryptedIdentityV3, error) {
