@@ -2598,7 +2598,7 @@ func (lc *LineClient) chatToChatInfo(ctx context.Context, chat *line.Chat, exclu
 	info := &bridgev2.ChatInfo{
 		Type:        &ct,
 		Name:        &name,
-		Avatar:      lc.avatarFromPicturePath(chat.PicturePath),
+		Avatar:      lc.avatarForChat(chat),
 		CanBackfill: true,
 		Members: &bridgev2.ChatMemberList{
 			IsFull:                     true,
@@ -3928,7 +3928,7 @@ func (lc *LineClient) syncSingleChat(ctx context.Context, op line.Operation) {
 
 	portalKey := networkid.PortalKey{ID: makePortalID(chat.ChatMid), Receiver: lc.UserLogin.ID}
 	info := &bridgev2.ChatInfo{
-		Avatar: lc.avatarFromPicturePath(chat.PicturePath),
+		Avatar: lc.avatarForChat(&chat),
 	}
 	if chat.Extra.GroupExtra != nil {
 		lc.setNativeMute(ctx, info, chat.ChatMid, chat.NotificationDisabled)
