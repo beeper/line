@@ -86,7 +86,8 @@ func (h *Handler) ConvertAudio(ctx context.Context, portal *bridgev2.Portal, int
 
 	audioData, err = h.decryptDownloadedMedia(audioData, decryptedBody, data.ContentMetadata, "audio")
 	if err != nil {
-		h.Log.Error().Err(err).Msg("Failed to decrypt audio data")
+		addMediaPayloadShape(h.Log.Error().Err(err).Str("msg_id", data.ID), decryptedBody, data.ContentMetadata).
+			Msg("Failed to decrypt audio data")
 		return nil, err
 	}
 

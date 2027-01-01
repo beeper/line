@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 
 	gen "github.com/beeper/line/pkg"
 	"github.com/beeper/line/pkg/line/password"
@@ -54,9 +55,20 @@ type Client struct {
 	AccessToken       string
 	OBSTokenCache     *OBSTokenCache
 	OnNextAccessToken func(string)
+	Log               *zerolog.Logger
 
 	channelTokenMu    sync.Mutex
 	channelTokenCache map[string]cachedChannelAccessToken
+}
+
+func (c *Client) logger(ctx context.Context) *zerolog.Logger {
+	if c != nil && c.Log != nil && c.Log.GetLevel() != zerolog.Disabled {
+		return c.Log
+	}
+	if ctx != nil {
+		return zerolog.Ctx(ctx)
+	}
+	return zerolog.Ctx(context.Background())
 }
 
 type LoginAttempt struct {
@@ -255,9 +267,17 @@ func (c *Client) waitForLoginJQ(verifier string) (*LoginResult, error) {
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		c.logger(c.requestContext()).Warn().
+			Err(err).
+			Strs("body_shape", shape.JSON(body, 3)).
+			Msg("Failed to parse LINE Q login polling response")
 		return nil, fmt.Errorf("failed to parse login Q polling response: %w", err)
 	}
 	if parsed.Result.AuthPhase != "QRCODE_VERIFIED" {
+		AddSafeUpperEnumField(
+			c.logger(c.requestContext()).Warn().Strs("body_shape", shape.JSON(body, 3)),
+			"auth_phase", parsed.Result.AuthPhase, true, 24,
+		).Msg("Unexpected authPhase in LINE Q login polling response")
 		return nil, fmt.Errorf("login Q polling: unexpected authPhase %q", parsed.Result.AuthPhase)
 	}
 	if parsed.Result.Verifier == "" {
@@ -301,6 +321,10 @@ func (c *Client) waitForLoginLF1(verifier string) (*LoginResult, error) {
 
 	var parsed LoginPollingResult
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		c.logger(c.requestContext()).Warn().
+			Err(err).
+			Strs("body_shape", shape.JSON(body, 3)).
+			Msg("Failed to parse LINE LF1 polling response")
 		return nil, fmt.Errorf("failed to parse LF1 polling response: %w", err)
 	}
 
@@ -529,6 +553,9 @@ func (c *Client) RefreshAccessToken(refreshToken string) (*TokenV3IssueResult, e
 	}
 	st := reply.Struct(0)
 	if st == nil {
+		c.logger(c.requestContext()).Warn().
+			Ints("reply_field_ids", reply.FieldIDs()).
+			Msg("LINE token refresh returned empty result")
 		return nil, errors.New("refresh response missing result")
 	}
 	res := &TokenV3IssueResult{
@@ -546,6 +573,9 @@ func (c *Client) RefreshAccessToken(refreshToken string) (*TokenV3IssueResult, e
 		}
 	}
 	if res.AccessToken == "" {
+		c.logger(c.requestContext()).Warn().
+			Ints("result_field_ids", st.FieldIDs()).
+			Msg("LINE token refresh response missing access token")
 		return nil, errors.New("refresh response missing access token")
 	}
 	c.AccessToken = res.AccessToken
@@ -658,7 +688,7 @@ func (c *Client) UploadOBSWithSID(data []byte, sid string) (string, error) {
 
 	oid := resp.Header.Get("x-obs-oid")
 	if oid == "" {
-		return "", errors.New("OBS upload succeeded but no x-obs-oid header returned")
+		return "", fmt.Errorf("OBS upload succeeded but no x-obs-oid header returned (headers=%s)", strings.Join(shape.Keys(resp.Header), ","))
 	}
 	return oid, nil
 }
@@ -731,7 +761,12 @@ func (c *Client) DownloadOBSWithSIDOptions(ctx context.Context, oid string, mess
 func (c *Client) DownloadOBSPublicResource(ctx context.Context, resource string) ([]byte, error) {
 	parsed, err := url.Parse(resource)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse public OBS resource: %w", err)
+		innerErr := UnwrapURLError(err)
+		c.logger(ctx).Warn().
+			Err(innerErr).
+			Str("url_shape", shape.URL(resource)).
+			Msg("Failed to parse LINE public OBS resource URL")
+		return nil, fmt.Errorf("failed to parse public OBS resource: %w", innerErr)
 	}
 	target := OBSBaseURL + resource
 	httpClient := c.obsHTTPClient()
@@ -739,6 +774,9 @@ func (c *Client) DownloadOBSPublicResource(ctx context.Context, resource string)
 		target = resource
 		httpClient = c.publicMediaHTTPClient()
 	} else if parsed.Host != "" || !strings.HasPrefix(parsed.Path, "/") {
+		c.logger(ctx).Warn().
+			Str("url_shape", shape.URL(resource)).
+			Msg("Rejected LINE public OBS resource URL")
 		return nil, errPublicMediaPolicy
 	}
 
@@ -918,6 +956,10 @@ func (c *Client) checkOBSObjectReady(ctx context.Context, obsURL, obsToken, mess
 
 	var info obsObjectInfo
 	if err = json.Unmarshal(body, &info); err != nil {
+		c.logger(ctx).Warn().
+			Err(err).
+			Strs("body_shape", shape.JSON(body, 2)).
+			Msg("Failed to parse LINE OBS object info")
 		return fmt.Errorf("%w: invalid response: %v", ErrOBSObjectValidation, err)
 	}
 	switch info.Status {
@@ -929,6 +971,13 @@ func (c *Client) checkOBSObjectReady(ctx context.Context, obsURL, obsToken, mess
 		}
 		return nil
 	default:
+		evt := c.logger(ctx).Warn().Strs("body_shape", shape.JSON(body, 2))
+		if isSafeLowerEnum(info.Status, 16) {
+			evt = evt.Str("obs_status", info.Status)
+		} else if info.Status != "" {
+			evt = evt.Int("obs_status_len", len(info.Status))
+		}
+		evt.Msg("Unexpected LINE OBS object info status")
 		return fmt.Errorf("%w: unexpected status %q", ErrOBSObjectValidation, info.Status)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -75,6 +76,9 @@ func messageDecryptLogContext(evt *zerolog.Event, msg *line.Message, chatMID str
 	if version := msg.ContentMetadata["e2eeVersion"]; version != "" {
 		evt = evt.Str("e2ee_version", version)
 	}
+	if len(msg.ContentMetadata) > 0 {
+		evt = evt.Strs("metadata_keys", shape.Keys(msg.ContentMetadata))
+	}
 	if len(msg.Chunks) >= 5 {
 		if senderKeyID, err := e2ee.DecodeKeyID(msg.Chunks[len(msg.Chunks)-2]); err == nil {
 			evt = evt.Int("sender_key_id", senderKeyID)
@@ -131,13 +135,16 @@ func (lc *LineClient) queueIncomingMessage(msg *line.Message, opType int) bool {
 func (lc *LineClient) queueIncomingMessageWithCallTarget(msg *line.Message, opType int, forcedCallTarget networkid.MessageID) bool {
 	// Only process known content types; skip system messages (group created, member invited, etc.)
 	if !isBridgeableContentType(msg) {
-		lc.UserLogin.Bridge.Log.Debug().
+		evt := lc.UserLogin.Bridge.Log.Debug().
 			Int("content_type", msg.ContentType).
 			Str("msg_id", msg.ID).
-			Interface("content_metadata", msg.ContentMetadata).
-			Str("text", msg.Text).
-			Int("chunk_count", len(msg.Chunks)).
-			Msg("Skipping unsupported content type")
+			Strs("metadata_keys", shape.Keys(msg.ContentMetadata)).
+			Int("text_len", len(msg.Text)).
+			Int("chunk_count", len(msg.Chunks))
+		if isCallMessage(msg) {
+			evt = line.AddSafeUpperEnumField(evt, "gc_evt_type", msg.ContentMetadata["GC_EVT_TYPE"], false, 12)
+		}
+		evt.Msg("Skipping unsupported content type")
 		return false
 	}
 
@@ -286,7 +293,9 @@ func (lc *LineClient) parseMessageTimestamp(msg *line.Message) time.Time {
 func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, opType int) (bodyText, unwrappedText string, decryptionFailed bool) {
 	// Handle Content
 	bodyText = msg.Text
+	attemptedDecrypt := false
 	if len(msg.Chunks) > 0 && (bodyText == "" || isLineDecryptFallbackText(bodyText)) {
+		attemptedDecrypt = true
 		bodyText = ""
 		decryptionFailed = true
 		if lc.E2EE != nil {
@@ -414,6 +423,13 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 			if t, ok := wrapper["text"].(string); ok {
 				unwrappedText = t
 			}
+		} else if attemptedDecrypt && !decryptionFailed {
+			lc.UserLogin.Bridge.Log.Debug().
+				Err(err).
+				Str("msg_id", msg.ID).
+				Int("content_type", msg.ContentType).
+				Strs("body_shape", shape.JSON([]byte(bodyText), 2)).
+				Msg("Failed to unmarshal decrypted LINE message JSON")
 		}
 	}
 	return bodyText, unwrappedText, decryptionFailed
@@ -512,6 +528,20 @@ func (lc *LineClient) convertLineMessage(ctx context.Context, portal *bridgev2.P
 		}
 		converted, err = h.ConvertInlineEmoji(ctx, portal, intent, data, unwrappedText, bodyText, replyRelatesTo)
 	} else {
+		replaceMeta := data.ContentMetadata["REPLACE"]
+		encryptedReplace := len(data.Chunks) > 0 && !decryptionFailed && bodyText != data.Text && strings.HasPrefix(bodyText, "{") && strings.Contains(bodyText, `"REPLACE"`)
+		if replaceMeta != "" || encryptedReplace {
+			evt := h.Log.Debug().
+				Str("msg_id", data.ID).
+				Strs("metadata_keys", shape.Keys(data.ContentMetadata))
+			if replaceMeta != "" {
+				evt = evt.Strs("replace_shape", shape.JSON([]byte(replaceMeta), 4))
+			}
+			if encryptedReplace {
+				evt = evt.Strs("body_shape", shape.JSON([]byte(bodyText), 5))
+			}
+			evt.Msg("Unrecognized LINE REPLACE sticon metadata")
+		}
 		// Skip empty/whitespace-only text messages (system messages that fell through)
 		if strings.TrimSpace(unwrappedText) == "" {
 			return nil, nil
@@ -536,7 +566,11 @@ func (lc *LineClient) convertLineMessage(ctx context.Context, portal *bridgev2.P
 			} `json:"MENTIONEES"`
 		}
 		if err := json.Unmarshal([]byte(mentionStr), &mentionData); err != nil {
-			lc.UserLogin.Bridge.Log.Debug().Err(err).Msg("Failed to unmarshal MENTION metadata")
+			lc.UserLogin.Bridge.Log.Debug().
+				Err(err).
+				Str("msg_id", data.ID).
+				Strs("mention_shape", shape.JSON([]byte(mentionStr), 3)).
+				Msg("Failed to unmarshal MENTION metadata")
 		} else {
 			ghostFormatter, ok := lc.UserLogin.Bridge.Matrix.(interface {
 				FormatGhostMXID(networkid.UserID) id.UserID

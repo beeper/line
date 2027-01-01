@@ -136,7 +136,10 @@ func ReadMoreCompact(data []byte) (Struct, error) {
 	if err != nil {
 		return nil, err
 	}
-	return nil, fmt.Errorf("tmc: unexpected root bitmap %d: %v", bitmap, val)
+	if st, ok := val.(Struct); ok {
+		return nil, fmt.Errorf("tmc: unexpected root bitmap %d (type=%d, fields=%v)", bitmap, ft, st.FieldIDs())
+	}
+	return nil, fmt.Errorf("tmc: unexpected root bitmap %d (type=%d)", bitmap, ft)
 }
 
 func decodeFieldBitmap(bitmap uint64) []int16 {

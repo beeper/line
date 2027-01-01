@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -133,8 +134,17 @@ func (lc *LineClient) handleIncomingCall(op line.Operation) {
 	}
 
 	var payload lineReceivedCallPayload
+	var parseErr error
 	if op.Param3 != "" {
-		_ = json.Unmarshal([]byte(op.Param3), &payload)
+		if parseErr = json.Unmarshal([]byte(op.Param3), &payload); parseErr != nil {
+			if lc.UserLogin != nil && lc.UserLogin.Bridge != nil {
+				lc.UserLogin.Bridge.Log.Debug().
+					Err(parseErr).
+					Int("op_type", op.Type).
+					Strs("param3_shape", shape.JSON([]byte(op.Param3), 2)).
+					Msg("Failed to parse incoming call payload")
+			}
+		}
 	}
 
 	var callType event.BeeperActionMessageCallType
@@ -144,6 +154,14 @@ func (lc *LineClient) handleIncomingCall(op line.Operation) {
 	case "CV":
 		callType = event.BeeperActionMessageCallTypeVideo
 	default:
+		if parseErr == nil && lc.UserLogin != nil && lc.UserLogin.Bridge != nil {
+			line.AddSafeUpperEnumField(
+				lc.UserLogin.Bridge.Log.Debug().
+					Int("op_type", op.Type).
+					Strs("param3_shape", shape.JSON([]byte(op.Param3), 2)),
+				"call_kind", payload.K, false, 12,
+			).Msg("Ignoring unknown LINE incoming call kind")
+		}
 		return
 	}
 

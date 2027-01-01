@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/util/shape"
 	"go.mau.fi/util/variationselector"
 
 	"maunium.net/go/mautrix/bridgev2"
@@ -429,6 +430,8 @@ func (lc *LineClient) convertMessageReactions(ctx context.Context, msg *line.Mes
 				Err(err).
 				Str("msg_id", msg.ID).
 				Str("reaction_sender", reaction.FromUserMID).
+				Int("predefined_reaction_type", reaction.ReactionType.PredefinedReactionType).
+				Bool("has_paid_reaction", reaction.ReactionType.PaidReactionType != nil).
 				Msg("Skipping unsupported historical reaction")
 			continue
 		}
@@ -508,7 +511,7 @@ func parseLineSticonURL(rawURL string) (linePaidReactionRef, error) {
 			Version:      version,
 		}, nil
 	}
-	return linePaidReactionRef{}, fmt.Errorf("not a LINE sticon URL: %s", rawURL)
+	return linePaidReactionRef{}, fmt.Errorf("not a LINE sticon URL: %s", shape.URL(rawURL))
 }
 
 func normalizeMatrixReactionKey(key string) string {

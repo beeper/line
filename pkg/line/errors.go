@@ -5,8 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 )
 
 var (
@@ -286,6 +290,8 @@ func loginPollingFailure(httpStatus int, body []byte) error {
 	details := "LINE response without a valid code"
 	if decodeErr == nil && response.Code != nil {
 		details = fmt.Sprintf("LINE response code %d", *response.Code)
+	} else if bodyShape := shape.JSON(body, 3); len(bodyShape) > 0 {
+		details = fmt.Sprintf("LINE response without a valid code (shape=%s)", strings.Join(bodyShape, ","))
 	}
 	if decodeErr == nil && response.Code != nil && *response.Code == 10051 && strings.EqualFold(response.Message, "RESPONSE_ERROR") && strings.EqualFold(response.Data.Name, "TalkException") {
 		response.Message = "RESPONSE_ERROR"
@@ -515,4 +521,55 @@ func isNoUsableE2EEGroupKeyTalkException(message string, data talkExceptionData)
 	return (data.Code == 5 && strings.EqualFold(data.Reason, "not found")) ||
 		(data.Code == 98 && strings.Contains(strings.ToLower(data.Reason), "member settings off")) ||
 		(data.Code == 100 && strings.EqualFold(strings.TrimSpace(data.Reason), "exceed max member"))
+}
+
+func UnwrapURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	if err != nil && strings.Contains(err.Error(), "failed to parse Location header") {
+		return errors.New("failed to parse redirect Location header")
+	}
+	return err
+}
+
+func AddSafeUpperEnumField(evt *zerolog.Event, key, raw string, allowUnderscore bool, maxLen int) *zerolog.Event {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return evt
+	}
+	if isSafeUpperEnum(val, allowUnderscore, maxLen) {
+		return evt.Str(key, val)
+	}
+	return evt.Int(key+"_len", len(val))
+}
+
+func isSafeUpperEnum(s string, allowUnderscore bool, maxLen int) bool {
+	if len(s) == 0 || len(s) > maxLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			continue
+		}
+		if allowUnderscore && c == '_' && i > 0 && i < len(s)-1 && s[i-1] != '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isSafeLowerEnum(s string, maxLen int) bool {
+	if len(s) == 0 || len(s) > maxLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
 }

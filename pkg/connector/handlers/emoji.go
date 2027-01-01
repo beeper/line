@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 
@@ -228,11 +229,21 @@ func (h *Handler) ConvertInlineEmoji(ctx context.Context, portal *bridgev2.Porta
 		}
 	}
 
-	h.Log.Debug().
+	fallbackEvt := h.Log.Debug().
 		Int("text_length", len(stkTxt)).
 		Int("raw_body_length", len(bodyText)).
 		Int("metadata_count", len(data.ContentMetadata)).
-		Msg("Falling back to text for inline emoji")
+		Strs("metadata_keys", shape.Keys(data.ContentMetadata))
+	if replaceMeta := data.ContentMetadata["REPLACE"]; replaceMeta != "" {
+		fallbackEvt = fallbackEvt.Strs("replace_shape", shape.JSON([]byte(replaceMeta), 4))
+	}
+	if len(data.Chunks) > 0 && bodyText != data.Text && strings.HasPrefix(strings.TrimSpace(bodyText), "{") {
+		fallbackEvt = fallbackEvt.Strs("body_shape", shape.JSON([]byte(bodyText), 5))
+	}
+	if sticonOwnership != "" {
+		fallbackEvt = fallbackEvt.Strs("ownership_shape", shape.JSON([]byte(sticonOwnership), 2))
+	}
+	fallbackEvt.Msg("Falling back to text for inline emoji")
 	return h.ConvertText(ctx, portal, intent, cleanInlineSticonPlaceholders(stkTxt), relatesTo)
 }
 

@@ -2,11 +2,14 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
 
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 
@@ -40,11 +43,21 @@ func (h *Handler) ConvertText(ctx context.Context, portal *bridgev2.Portal, inte
 				},
 			}
 			if info.Image != "" && info.Obs.CDN != "" {
-				if err := h.uploadPreviewImage(ctx, client, portal, intent, info.Obs.CDN+info.Image, preview); err != nil {
-					h.Log.Warn().Err(err).Str("url", requestURL).Msg("Failed to bridge link preview image")
+				previewImageURL := info.Obs.CDN + info.Image
+				if err := h.uploadPreviewImage(ctx, client, portal, intent, previewImageURL, preview); err != nil {
+					h.Log.Warn().
+						Err(line.UnwrapURLError(err)).
+						Str("image_url_shape", shape.URL(previewImageURL)).
+						Msg("Failed to bridge link preview image")
 				}
 			}
 			content.BeeperLinkPreviews = []*event.BeeperLinkPreview{preview}
+		} else {
+			var syntaxErr *json.SyntaxError
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+				h.Log.Debug().Err(err).Msg("Failed to decode LINE pageinfo response")
+			}
 		}
 	}
 

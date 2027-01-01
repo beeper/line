@@ -17,6 +17,8 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/status"
 
+	"github.com/rs/zerolog"
+
 	"github.com/beeper/line/pkg/e2ee"
 	"github.com/beeper/line/pkg/line"
 )
@@ -287,7 +289,17 @@ func (lc *LineClient) newClientWithToken(token string) *line.Client {
 }
 
 func (lc *LineClient) newAPIClient(token string) *line.Client {
-	return newLineAPIClientWithHTTP(token, lc.legyHTTP)
+	client := newLineAPIClientWithHTTP(token, lc.legyHTTP)
+	if lc != nil && lc.UserLogin != nil {
+		if lc.UserLogin.Log.GetLevel() != zerolog.Disabled {
+			log := lc.UserLogin.Log
+			client.Log = &log
+		} else if lc.UserLogin.Bridge != nil {
+			log := lc.UserLogin.Bridge.Log
+			client.Log = &log
+		}
+	}
+	return client
 }
 
 func (lc *LineClient) verifyNoE2EE(client *line.Client) error {

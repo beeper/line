@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/util/shape"
+
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
@@ -157,8 +159,11 @@ func productStickers(product line.ShopProduct) ([]lineSticker, error) {
 		return nil, err
 	}
 	summary := product.ProductTypeSummary.Sticker
-	if summary == nil || summary.ResourceType < 1 || summary.ResourceType > 6 {
-		return nil, fmt.Errorf("unsupported LINE sticker resource type")
+	if summary == nil {
+		return nil, fmt.Errorf("unsupported LINE sticker resource type (missing summary)")
+	}
+	if summary.ResourceType < 1 || summary.ResourceType > 6 {
+		return nil, fmt.Errorf("unsupported LINE sticker resource type %d", summary.ResourceType)
 	}
 	base := lineSticker{
 		ProductID: product.ID, Version: version, Hash: summary.Hash, Body: product.Name,
@@ -188,8 +193,11 @@ func productSticons(product line.ShopProduct, metaJSON []byte) ([]lineSticker, e
 		return nil, err
 	}
 	summary := product.ProductTypeSummary.Sticon
-	if summary == nil || (summary.ResourceType != 1 && summary.ResourceType != 2) {
-		return nil, fmt.Errorf("unsupported LINE emoji resource type")
+	if summary == nil {
+		return nil, fmt.Errorf("unsupported LINE emoji resource type (missing summary)")
+	}
+	if summary.ResourceType != 1 && summary.ResourceType != 2 {
+		return nil, fmt.Errorf("unsupported LINE emoji resource type %d", summary.ResourceType)
 	}
 	var meta struct {
 		Orders   []string          `json:"orders"`
@@ -242,6 +250,13 @@ func (lc *LineClient) packStickers(ctx context.Context, product line.ShopProduct
 	}
 	sticons, err = productSticons(product, meta)
 	if err != nil {
+		if lc.UserLogin != nil {
+			lc.UserLogin.Log.Warn().
+				Err(err).
+				Str("product_id", product.ID).
+				Strs("meta_shape", shape.JSON(meta, 2)).
+				Msg("Failed to parse LINE emoji pack metadata")
+		}
 		return nil, err
 	}
 	lc.sticonPacksMu.Lock()
