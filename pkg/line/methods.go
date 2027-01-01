@@ -241,11 +241,23 @@ func (c *Client) NegotiateE2EEPublicKey(mid string) (*E2EEPublicKey, error) {
 	if res.Has(3) && specVersion == -1 && len(allowedTypes) == 0 {
 		return nil, fmt.Errorf("%w: %w", ErrNoUsableE2EEPublicKey, ErrE2EEPublicKeyDisabled)
 	}
+	if res.Has(3) && specVersion == -1 {
+		return nil, fmt.Errorf("%w: unsupported specVersion %d", ErrNoUsableE2EEPublicKey, specVersion)
+	}
 	pk := res.Struct(2)
 	if pk == nil {
 		return nil, fmt.Errorf("%w: missing publicKey in negotiateE2EEPublicKey", ErrNoUsableE2EEPublicKey)
 	}
-	return decodeE2EEPublicKeyStruct(pk, specVersion)
+	key, err := decodeE2EEPublicKeyStruct(pk, specVersion)
+	if err != nil {
+		return nil, err
+	}
+	if res.Has(3) {
+		key.SpecVersion = specVersion
+	}
+	key.AllowedTypes = allowedTypes
+	key.HasAllowedTypes = res.Has(1)
+	return key, nil
 }
 
 func (c *Client) GetE2EEPublicKey(mid string, keyVersion, keyID int) (*E2EEPublicKey, error) {

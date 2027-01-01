@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -163,10 +164,30 @@ type cachedMediaFlow struct {
 }
 
 type peerKeyInfo struct {
-	raw       int
-	pub       string
-	noE2EE    bool      // true if peer has Letter Sealing off
-	checkedAt time.Time // when noE2EE was last verified
+	raw             int
+	pub             string
+	specVersion     int
+	allowedTypes    []int
+	hasAllowedTypes bool
+	noE2EE          bool      // true if peer has Letter Sealing off
+	checkedAt       time.Time // when noE2EE was last verified
+}
+
+func (p peerKeyInfo) allowsContentType(contentType int) bool {
+	if p.noE2EE {
+		return false
+	}
+	if !p.hasAllowedTypes {
+		return true
+	}
+	return slices.Contains(p.allowedTypes, contentType)
+}
+
+func effectiveSpecVersion(specVersion int) int {
+	if specVersion == 0 {
+		return 2
+	}
+	return specVersion
 }
 
 const contactCacheTTL = 1 * time.Hour

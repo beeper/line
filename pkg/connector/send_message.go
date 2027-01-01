@@ -161,6 +161,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 
 	// Determine whether we need to send as plain text (peer/group has Letter Sealing off).
 	plainText := false
+	var peerKey peerKeyInfo
 	if sticker != nil {
 		// LINE sends native stickers as metadata without an encrypted payload.
 		plainText = true
@@ -177,7 +178,8 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		}
 	} else {
 		// 1:1 — probe peer key to determine E2EE support
-		_, _, errPeer := lc.ensurePeerKey(ctx, portalMid)
+		var errPeer error
+		peerKey, errPeer = lc.ensurePeerKeyInfo(ctx, portalMid)
 		if errPeer != nil && line.IsNoUsableE2EEPublicKey(errPeer) {
 			plainText = true
 		} else if errPeer != nil {
@@ -187,6 +189,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 
 	var chunks []string
 	var sentPeerKey int
+	var sentSpecVersion int
 	var err error
 	contentType := int(ContentText)
 	contentMetadata := map[string]string{}
@@ -264,15 +267,35 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		}
 	}
 
+	targetContentType := contentTypeForMsgType(effectiveMsgType)
+	if !plainText && !isGroup && !peerKey.allowsContentType(targetContentType) {
+		lc.UserLogin.Bridge.Log.Info().
+			Str("portal", portalMid).
+			Int("content_type", targetContentType).
+			Int("spec_version", peerKey.specVersion).
+			Ints("allowed_types", peerKey.allowedTypes).
+			Msg("Peer E2EE negotiation excludes content type, sending plain")
+		plainText = true
+		delete(contentMetadata, "e2eeVersion")
+	}
+
 	// For non-text messages, check with the server whether to use E2EE or plain media upload.
 	// This must happen before media processing since it affects the upload path.
 	useE2EEMedia := !plainText
 	if useE2EEMedia && effectiveMsgType != event.MsgText && effectiveMsgType != event.MsgLocation {
-		mediaContentType := contentTypeForMsgType(effectiveMsgType)
-		if !lc.shouldUseE2EEMediaFlow(portalMid, mediaContentType) {
+		if !isGroup && effectiveSpecVersion(peerKey.specVersion) < 2 {
 			lc.UserLogin.Bridge.Log.Info().
 				Str("portal", portalMid).
-				Int("content_type", mediaContentType).
+				Int("content_type", targetContentType).
+				Int("spec_version", peerKey.specVersion).
+				Msg("Peer E2EE spec version requires plain media flow")
+			useE2EEMedia = false
+			plainText = true
+			delete(contentMetadata, "e2eeVersion")
+		} else if !lc.shouldUseE2EEMediaFlow(portalMid, targetContentType) {
+			lc.UserLogin.Bridge.Log.Info().
+				Str("portal", portalMid).
+				Int("content_type", targetContentType).
 				Msg("Server indicates plain media flow for this chat")
 			useE2EEMedia = false
 			plainText = true
@@ -795,18 +818,21 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				}
 			}
 		} else {
-			// 1-1 Encryption (peer key already fetched above)
 			myRaw, myKeyID, errKey := lc.E2EE.MyKeyIDs()
 			if errKey != nil {
 				return nil, wrapConvertError(fmt.Errorf("missing own E2EE key: %w", errKey))
 			}
-			peerRaw, peerPub, errPeer := lc.ensurePeerKey(ctx, portalMid)
-			if errPeer != nil {
-				return nil, wrapSendError(fmt.Errorf("failed to get peer key: %w", errPeer))
-			}
-			sentPeerKey = peerRaw
+			sentPeerKey = peerKey.raw
+			sentSpecVersion = peerKey.specVersion
 
-			chunks, err = lc.E2EE.EncryptMessageV2Raw(portalMid, fromMid, myKeyID, peerPub, myRaw, peerRaw, contentType, payload)
+			chunks, err = lc.E2EE.EncryptMessageRaw(portalMid, fromMid, myKeyID, peerKey.pub, myRaw, peerKey.raw, contentType, peerKey.specVersion, payload)
+			if err == nil && effectiveSpecVersion(peerKey.specVersion) == 1 {
+				lc.UserLogin.Bridge.Log.Debug().
+					Str("portal", portalMid).
+					Int("peer_key_id", peerKey.raw).
+					Int("spec_version", peerKey.specVersion).
+					Msg("Encrypted 1:1 message with Letter Sealing V1")
+			}
 		}
 
 		if err != nil {
@@ -867,42 +893,90 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 
 	sentMsg, err := sendLineMessage(reqSeq, lineMsg)
 
+	retryPlainText := func() {
+		fallBackToPlainText()
+		lineMsg.Chunks = nil
+		lineMsg.Text = plainTextBody
+		lineMsg.Location = location
+		sentMsg, err = sendLineMessage(lc.nextReqSeq(), lineMsg)
+	}
+
 	if err != nil && !isGroup && !plainText && line.IsE2EEReceiverKeyRejected(err) {
 		lc.cacheMu.Lock()
-		if lc.peerKeys[portalMid].raw == sentPeerKey {
+		if cached, ok := lc.peerKeys[portalMid]; ok && cached.raw == sentPeerKey && effectiveSpecVersion(cached.specVersion) == effectiveSpecVersion(sentSpecVersion) {
 			delete(lc.peerKeys, portalMid)
 		}
 		lc.cacheMu.Unlock()
-		myRaw, myKeyID, errKey := lc.E2EE.MyKeyIDs()
-		peerRaw, peerPub, errPeer := lc.ensurePeerKey(ctx, portalMid)
-		if errKey == nil && errPeer == nil && peerRaw != sentPeerKey {
-			lc.UserLogin.Bridge.Log.Info().Err(err).
-				Str("chat_mid", portalMid).
-				Int("peer_key_id", peerRaw).
-				Msg("LINE rejected the receiver key, retrying with the renegotiated key")
-			if retryChunks, errEnc := lc.E2EE.EncryptMessageV2Raw(portalMid, fromMid, myKeyID, peerPub, myRaw, peerRaw, contentType, payload); errEnc == nil {
-				lineMsg.Chunks = retryChunks
-				contentMetadata["e2eeVersion"] = strconv.Itoa(e2ee.ChunksVersion(retryChunks))
-				sentMsg, err = sendLineMessage(lc.nextReqSeq(), lineMsg)
-			}
-		}
-		if line.IsNoUsableE2EEPublicKey(errPeer) || (errPeer == nil && line.IsE2EEUnavailable(err)) {
-			lc.markPeerNoE2EE(portalMid)
+		renegKey, errPeer := lc.ensurePeerKeyInfo(ctx, portalMid)
+		isMediaContent := contentType != int(ContentText) && contentType != int(ContentLocation)
+		if line.IsNoUsableE2EEPublicKey(errPeer) || (errPeer == nil && (!renegKey.allowsContentType(contentType) || (isMediaContent && effectiveSpecVersion(renegKey.specVersion) < 2))) {
 			lc.UserLogin.Bridge.Log.Warn().Err(err).
 				Str("chat_mid", portalMid).
+				Int("content_type", contentType).
 				Int("sent_peer_key_id", sentPeerKey).
-				Int("negotiated_peer_key_id", peerRaw).
-				Msg("LINE rejected E2EE for this chat, falling back to plain text")
-			fallBackToPlainText()
-			lineMsg.Chunks = nil
-			lineMsg.Text = plainTextBody
-			lineMsg.Location = location
-			sentMsg, err = sendLineMessage(lc.nextReqSeq(), lineMsg)
+				Int("negotiated_peer_key_id", renegKey.raw).
+				Int("spec_version", renegKey.specVersion).
+				Ints("allowed_types", renegKey.allowedTypes).
+				Msg("Renegotiated DM does not allow E2EE for this message, resending plain")
+			retryPlainText()
+		} else if errPeer == nil && (renegKey.raw != sentPeerKey || effectiveSpecVersion(renegKey.specVersion) != effectiveSpecVersion(sentSpecVersion)) {
+			myRaw, myKeyID, errKey := lc.E2EE.MyKeyIDs()
+			if isTerminalCryptoError(errKey) {
+				return nil, wrapConvertError(errKey)
+			}
+			if errKey != nil {
+				lc.UserLogin.Bridge.Log.Warn().Err(errKey).
+					Str("chat_mid", portalMid).
+					Msg("Missing own E2EE key while retrying after receiver key rejection")
+			} else {
+				lc.UserLogin.Bridge.Log.Info().Err(err).
+					Str("chat_mid", portalMid).
+					Int("peer_key_id", renegKey.raw).
+					Int("spec_version", renegKey.specVersion).
+					Msg("LINE rejected the receiver key, retrying with the renegotiated key")
+				retryChunks, errEnc := lc.E2EE.EncryptMessageRaw(portalMid, fromMid, myKeyID, renegKey.pub, myRaw, renegKey.raw, contentType, renegKey.specVersion, payload)
+				if isTerminalCryptoError(errEnc) {
+					return nil, wrapConvertError(errEnc)
+				}
+				if errEnc != nil {
+					lc.UserLogin.Bridge.Log.Warn().Err(errEnc).
+						Str("chat_mid", portalMid).
+						Int("peer_key_id", renegKey.raw).
+						Int("spec_version", renegKey.specVersion).
+						Msg("Failed to re-encrypt DM with renegotiated key")
+				} else {
+					lineMsg.Chunks = retryChunks
+					contentMetadata["e2eeVersion"] = strconv.Itoa(e2ee.ChunksVersion(retryChunks))
+					sentPeerKey = renegKey.raw
+					sentSpecVersion = renegKey.specVersion
+					sentMsg, err = sendLineMessage(lc.nextReqSeq(), lineMsg)
+				}
+			}
 		} else if errPeer != nil {
 			lc.UserLogin.Bridge.Log.Warn().Err(errPeer).
 				Str("chat_mid", portalMid).
 				Msg("Failed to renegotiate the receiver key after LINE rejected it")
+		} else {
+			lc.UserLogin.Bridge.Log.Warn().Err(err).
+				Str("chat_mid", portalMid).
+				Int("content_type", contentType).
+				Int("sent_peer_key_id", sentPeerKey).
+				Int("negotiated_peer_key_id", renegKey.raw).
+				Int("sent_spec_version", sentSpecVersion).
+				Int("negotiated_spec_version", renegKey.specVersion).
+				Ints("allowed_types", renegKey.allowedTypes).
+				Msg("LINE rejected DM E2EE send and renegotiation returned unchanged key parameters")
 		}
+	}
+
+	if err != nil && !isGroup && !plainText && line.IsE2EERetryPlain(err) {
+		lc.UserLogin.Bridge.Log.Warn().Err(err).
+			Str("chat_mid", portalMid).
+			Int("content_type", contentType).
+			Int("sent_peer_key_id", sentPeerKey).
+			Int("sent_spec_version", sentSpecVersion).
+			Msg("LINE requested plain retry for DM, resending without E2EE")
+		retryPlainText()
 	}
 
 	// LINE rejects some file types from the Chrome Extension client.
@@ -959,17 +1033,28 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				if errKey != nil {
 					return nil, wrapConvertError(fmt.Errorf("missing own E2EE key for zip retry: %w", errKey))
 				}
-				peerRaw, peerPub, errPeer := lc.ensurePeerKey(ctx, portalMid)
-				if errPeer != nil {
+				zipPeerKey, errPeer := lc.ensurePeerKeyInfo(ctx, portalMid)
+				if line.IsNoUsableE2EEPublicKey(errPeer) || (errPeer == nil && (!zipPeerKey.allowsContentType(contentType) || effectiveSpecVersion(zipPeerKey.specVersion) < 2)) {
+					plainText = true
+					plainMediaData = zipData
+					delete(contentMetadata, "e2eeVersion")
+					delete(contentMetadata, "OID")
+					delete(contentMetadata, "SID")
+					delete(contentMetadata, "ENC_KM")
+					lineMsg.Chunks = nil
+				} else if errPeer != nil {
 					return nil, wrapSendError(fmt.Errorf("failed to get peer key for zip retry: %w", errPeer))
+				} else {
+					chunks, err = lc.E2EE.EncryptMessageRaw(portalMid, fromMid, myKeyID, zipPeerKey.pub, myRaw, zipPeerKey.raw, contentType, zipPeerKey.specVersion, zipPayload)
 				}
-				chunks, err = lc.E2EE.EncryptMessageV2Raw(portalMid, fromMid, myKeyID, peerPub, myRaw, peerRaw, contentType, zipPayload)
 			}
-			if err != nil {
-				return nil, wrapConvertError(fmt.Errorf("failed to encrypt zipped file message: %w", err))
+			if !plainText {
+				if err != nil {
+					return nil, wrapConvertError(fmt.Errorf("failed to encrypt zipped file message: %w", err))
+				}
+				lineMsg.Chunks = chunks
+				contentMetadata["e2eeVersion"] = strconv.Itoa(e2ee.ChunksVersion(chunks))
 			}
-			lineMsg.Chunks = chunks
-			contentMetadata["e2eeVersion"] = strconv.Itoa(e2ee.ChunksVersion(chunks))
 		}
 
 		retryReqSeq := int(time.Now().UnixMilli() % 1_000_000_000)
@@ -1126,6 +1211,8 @@ func contentTypeForMsgType(msgType event.MessageType) int {
 		return int(ContentAudio)
 	case event.MsgFile:
 		return int(ContentFile)
+	case event.MsgLocation:
+		return int(ContentLocation)
 	default:
 		return int(ContentText)
 	}
