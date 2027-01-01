@@ -224,7 +224,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 
 	var mediaData []byte
 	var imageMimeType, imageFileName string
-	var videoDurationMS int
+	var videoDurationMS, videoWidth, videoHeight int
 	switch effectiveMsgType {
 	case event.MsgImage, event.MsgFile, event.MsgVideo, event.MsgAudio:
 		mediaData, err = lc.UserLogin.Bridge.Bot.DownloadMedia(ctx, msg.Content.URL, msg.Content.File)
@@ -246,7 +246,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		}
 		if effectiveMsgType == event.MsgVideo && len(mediaData) <= lineMediaSizeLimits[event.MsgVideo] {
 			var videoData []byte
-			videoData, videoDurationMS, err = prepareLineVideo(ctx, mediaData, msg.Content.Info)
+			videoData, videoDurationMS, videoWidth, videoHeight, err = prepareLineVideo(ctx, mediaData, msg.Content.Info)
 			if errors.Is(err, errSendVideoAsFile) {
 				lc.UserLogin.Bridge.Log.Info().Err(err).Msg("LINE can't play this video, sending it as a file")
 				effectiveMsgType = event.MsgFile
@@ -303,6 +303,24 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		}
 	}
 
+	if !plainText && isGroup {
+		if errFetch := lc.fetchAndUnwrapGroupKey(ctx, portalMid, 0); line.IsMemberSettingsOff(errFetch) {
+			lc.markGroupNoE2EE(portalMid)
+			lc.UserLogin.Bridge.Log.Warn().Err(errFetch).Str("chat_mid", portalMid).
+				Msg("Group E2EE is off because a member has Letter Sealing off, sending as plain text")
+			plainText = true
+			delete(contentMetadata, "e2eeVersion")
+		} else if errFetch != nil {
+			lc.UserLogin.Bridge.Log.Debug().Err(errFetch).Str("chat_mid", portalMid).Msg("fetchAndUnwrapGroupKey before encrypt failed")
+			if isTerminalCryptoError(errFetch) {
+				return nil, errFetch
+			}
+			if errFetch = lineGroupE2EEFetchFailureError(errFetch); errFetch != nil {
+				return nil, errFetch
+			}
+		}
+	}
+
 	// For plain text, we set lineMsg.Text directly; payload is used only for E2EE.
 	var payload []byte
 	var plainTextBody string // used when plainText == true for text messages
@@ -311,12 +329,10 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 
 	// For plain media: we send the message first, then upload media to r/talk/m/{msgId}.
 	var plainMediaData []byte // raw media data to upload after sending
-	var plainThumbData []byte // raw thumbnail data to upload after sending
 
 	// Save original data in case E2EE fails and we fall back to plain.
 	var originalMediaData []byte
-	var originalThumbData []byte
-	var plainImageContentInfo string
+	var imageMediaContentInfo map[string]interface{}
 
 	// For file uploads, save the raw data so we can retry with ZIP wrapping if LINE rejects
 	// the raw file (some file types require ZIP, others like PDF work directly).
@@ -389,11 +405,10 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			// Plain media: save data for post-send upload to r/talk/m/{msgId}
 			plainMediaData = data
 
-			thumbnailData, thumbWidth, thumbHeight, err := generateThumbnail(data)
+			thumbWidth, thumbHeight, err := imageThumbnailDimensions(data)
 			if err != nil {
-				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to generate thumbnail, continuing without it")
-			} else {
-				plainThumbData = thumbnailData
+				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to read image dimensions for thumbnail info, continuing without it")
+			} else if thumbWidth > 0 && thumbHeight > 0 {
 				mediaThumbInfo := map[string]interface{}{
 					"width":  thumbWidth,
 					"height": thumbHeight,
@@ -425,11 +440,6 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		} else {
 			// E2EE: encrypt, upload to OBS first, send with OID
 			originalMediaData = data
-			if isGroup {
-				if thumbData, _, _, tErr := generateThumbnail(data); tErr == nil {
-					originalThumbData = thumbData
-				}
-			}
 
 			uploadData, keyMaterialB64, err := lc.encryptFileData(data)
 			if err != nil {
@@ -483,20 +493,16 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			}
 			contentMetadata["FILE_NAME"] = fileName
 
-			mediaContentInfo := map[string]interface{}{
+			imageMediaContentInfo = map[string]interface{}{
 				"category":  "original",
 				"fileSize":  len(uploadData),
 				"extension": extension,
 			}
 			if isAnimated {
-				mediaContentInfo["animated"] = true
+				imageMediaContentInfo["animated"] = true
 			}
-			if mediaInfoJSON, err := json.Marshal(mediaContentInfo); err == nil {
+			if mediaInfoJSON, err := json.Marshal(imageMediaContentInfo); err == nil {
 				contentMetadata["MEDIA_CONTENT_INFO"] = string(mediaInfoJSON)
-			}
-			mediaContentInfo["fileSize"] = len(data)
-			if plainInfoJSON, err := json.Marshal(mediaContentInfo); err == nil {
-				plainImageContentInfo = string(plainInfoJSON)
 			}
 
 			imgPayload := map[string]string{"keyMaterial": keyMaterialB64}
@@ -580,18 +586,8 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			// Plain media: save data for post-send upload
 			plainMediaData = data
 
-			thumbnailData, thumbWidth, thumbHeight, err := extractVideoThumbnail(ctx, data)
-			if err != nil {
-				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to extract video thumbnail, using placeholder")
-				thumbWidth = 384
-				thumbHeight = 384
-				placeholderImg := image.NewRGBA(image.Rect(0, 0, thumbWidth, thumbHeight))
-				var thumbBuf bytes.Buffer
-				jpeg.Encode(&thumbBuf, placeholderImg, &jpeg.Options{Quality: 30})
-				thumbnailData = thumbBuf.Bytes()
-			}
-			if len(thumbnailData) > 0 {
-				plainThumbData = thumbnailData
+			thumbWidth, thumbHeight := scaleThumbnailDimensions(videoWidth, videoHeight, 384)
+			if thumbWidth > 0 && thumbHeight > 0 {
 				mediaThumbInfo := map[string]interface{}{
 					"width":  thumbWidth,
 					"height": thumbHeight,
@@ -645,7 +641,6 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				jpeg.Encode(&thumbBuf, placeholderImg, &jpeg.Options{Quality: 30})
 				thumbnailData = thumbBuf.Bytes()
 			}
-			originalThumbData = thumbnailData
 
 			if len(thumbnailData) > 0 {
 				if thumbToUpload, err := encryptThumbnail(thumbnailData, keyMaterialB64); err != nil {
@@ -782,29 +777,14 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			delete(contentMetadata, "SID")
 			delete(contentMetadata, "ENC_KM")
 			plainMediaData = originalMediaData
-			plainThumbData = originalThumbData
-			if len(originalMediaData) > 0 {
-				contentMetadata["FILE_SIZE"] = strconv.Itoa(len(originalMediaData))
-			}
-			if plainImageContentInfo != "" {
-				contentMetadata["MEDIA_CONTENT_INFO"] = plainImageContentInfo
-			}
-		}
-	}
-
-	if !plainText && isGroup {
-		if errFetch := lc.fetchAndUnwrapGroupKey(ctx, portalMid, 0); line.IsMemberSettingsOff(errFetch) {
-			lc.markGroupNoE2EE(portalMid)
-			lc.UserLogin.Bridge.Log.Warn().Err(errFetch).Str("chat_mid", portalMid).
-				Msg("Group E2EE is off because a member has Letter Sealing off, sending as plain text")
-			fallBackToPlainText()
-		} else if errFetch != nil {
-			lc.UserLogin.Bridge.Log.Debug().Err(errFetch).Str("chat_mid", portalMid).Msg("fetchAndUnwrapGroupKey before encrypt failed")
-			if isTerminalCryptoError(errFetch) {
-				return nil, errFetch
-			}
-			if errFetch = lineGroupE2EEFetchFailureError(errFetch); errFetch != nil {
-				return nil, errFetch
+			if contentType == int(ContentImage) && plainMediaData != nil {
+				contentMetadata["FILE_SIZE"] = fmt.Sprintf("%d", len(plainMediaData))
+				if imageMediaContentInfo != nil {
+					imageMediaContentInfo["fileSize"] = len(plainMediaData)
+					if mediaInfoJSON, err := json.Marshal(imageMediaContentInfo); err == nil {
+						contentMetadata["MEDIA_CONTENT_INFO"] = string(mediaInfoJSON)
+					}
+				}
 			}
 		}
 	}
@@ -1157,15 +1137,6 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			Str("obs_type", obsType).
 			Int("media_size", len(plainMediaData)).
 			Msg("Uploaded plain media after sending")
-
-		if plainThumbData != nil && contentType != int(ContentImage) {
-			previewID := fmt.Sprintf("%s__ud-preview", sentMsg.ID)
-			if err := callLineErr(func(client *line.Client) error {
-				return client.UploadOBSPlain(plainThumbData, previewID, obsType)
-			}); err != nil {
-				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to upload plain media thumbnail, continuing without it")
-			}
-		}
 	}
 
 	return &bridgev2.MatrixMessageResponse{
