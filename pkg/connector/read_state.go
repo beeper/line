@@ -36,6 +36,47 @@ func (lc *LineClient) noteOwnRead(mid, target string) {
 	lc.ownReadTargets[mid] = readID.String()
 }
 
+func (lc *LineClient) readPosition(mid, lastSeen string) *big.Int {
+	readID := messageIDValue(lastSeen)
+	if readID == nil {
+		readID = new(big.Int)
+	}
+	if ownReadID := messageIDValue(lc.ownReadTarget(mid)); ownReadID != nil && ownReadID.Cmp(readID) > 0 {
+		readID = ownReadID
+	}
+	return readID
+}
+
+func (lc *LineClient) isBackfillRead(ctx context.Context, portal *bridgev2.Portal, messages []*bridgev2.BackfillMessage) bool {
+	mid := string(portal.ID)
+	_, boxes, err := callLineResult(lc, ctx, func(client *line.Client) (map[string]line.MessageBox, error) {
+		return client.GetMessageBoxesByIDsContext(ctx, []string{mid})
+	})
+	if err != nil {
+		lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", mid).Msg("Failed to fetch read state for backfill")
+		return false
+	}
+	box, ok := boxes[mid]
+	if !ok {
+		return false
+	}
+	readID := lc.readPosition(mid, box.LastSeenMessageID)
+	isRead := func(id networkid.MessageID) bool {
+		messageID := messageIDValue(string(id))
+		return messageID != nil && messageID.Cmp(readID) <= 0
+	}
+	lastIncoming, err := lc.UserLogin.Bridge.DB.Message.GetLastNonFakePartAtOrBeforeTimeExcludingSender(ctx, portal.PortalKey, messages[len(messages)-1].Timestamp, makeUserID(lc.Mid))
+	if err != nil {
+		lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", mid).Msg("Failed to get last incoming message for backfill read state")
+		return false
+	} else if lastIncoming != nil && !isRead(lastIncoming.ID) {
+		return false
+	}
+	return !slices.ContainsFunc(messages, func(msg *bridgev2.BackfillMessage) bool {
+		return !msg.Sender.IsFromMe && !isRead(msg.ID)
+	})
+}
+
 func (lc *LineClient) queueStartupReadReceipts(ctx context.Context, caughtUp map[string][]networkid.MessageID) {
 	chatMIDs := make([]string, 0, len(caughtUp))
 	for mid := range caughtUp {
@@ -75,13 +116,7 @@ func (lc *LineClient) startupReadReceipt(mid, lastSeen string, caughtUp []networ
 			result := bridgev2.EventHandlingResultFailed.WithError(err)
 			return &result
 		}
-		readID, valid := new(big.Int).SetString(lastSeen, 10)
-		if !valid || readID.Sign() <= 0 {
-			readID = new(big.Int)
-		}
-		if ownReadID, ok := new(big.Int).SetString(lc.ownReadTarget(mid), 10); ok && ownReadID.Cmp(readID) > 0 {
-			readID = ownReadID
-		}
+		readID := lc.readPosition(mid, lastSeen)
 		if readID.Sign() <= 0 {
 			return &ignore
 		}
