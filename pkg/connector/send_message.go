@@ -281,10 +281,15 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 	}
 
 	if !plainText && isGroup {
-		if errFetch := lc.fetchAndUnwrapGroupKey(ctx, portalMid, 0); line.IsMemberSettingsOff(errFetch) {
+		if errFetch := lc.fetchAndUnwrapGroupKey(ctx, portalMid, 0); line.IsMemberSettingsOff(errFetch) || line.IsNoUsableE2EEGroupKey(errFetch) {
 			lc.markGroupNoE2EE(portalMid)
-			lc.UserLogin.Bridge.Log.Warn().Err(errFetch).Str("chat_mid", portalMid).
-				Msg("Group E2EE is off because a member has Letter Sealing off, sending as plain text")
+			if line.IsMemberSettingsOff(errFetch) {
+				lc.UserLogin.Bridge.Log.Warn().Err(errFetch).Str("chat_mid", portalMid).
+					Msg("Group E2EE is off because a member has Letter Sealing off, sending as plain text")
+			} else {
+				lc.UserLogin.Bridge.Log.Warn().Err(errFetch).Str("chat_mid", portalMid).
+					Msg("Group has no usable E2EE key, sending as plain text")
+			}
 			plainText = true
 			delete(contentMetadata, "e2eeVersion")
 		} else if errFetch != nil {
