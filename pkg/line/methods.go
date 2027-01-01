@@ -40,6 +40,14 @@ func (c *OBSTokenCache) set(token string, expiry time.Time) {
 	c.mu.Unlock()
 }
 
+func (c *OBSTokenCache) HasToken() bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.get()
+	return ok
+}
+
 func (c *OBSTokenCache) Invalidate() {
 	c.set("", time.Time{})
 }
@@ -589,11 +597,17 @@ func (c *Client) GetLastOpRevisionContext(ctx context.Context) (int64, error) {
 }
 
 func (c *Client) AcquireEncryptedAccessToken() (string, error) {
-	if cached, ok := c.OBSTokenCache.get(); ok {
-		return cached, nil
+	return c.AcquireEncryptedAccessTokenContext(c.requestContext())
+}
+
+func (c *Client) AcquireEncryptedAccessTokenContext(ctx context.Context) (string, error) {
+	if c.OBSTokenCache != nil {
+		if cached, ok := c.OBSTokenCache.get(); ok {
+			return cached, nil
+		}
 	}
 	reply, err := c.callTalk(
-		c.requestContext(),
+		ctx,
 		"acquireEncryptedAccessToken",
 		thrift.Field{ID: 2, Type: thrift.TypeI32, Value: int32(2)},
 	)
@@ -606,8 +620,10 @@ func (c *Client) AcquireEncryptedAccessToken() (string, error) {
 		return "", errors.New("invalid encrypted token format: missing separator")
 	}
 	token := parts[1]
-	if expirySec, err := strconv.Atoi(parts[0]); err == nil && expirySec > 0 {
-		c.OBSTokenCache.set(token, time.Now().Add(time.Duration(expirySec)*time.Second-obsTokenBuffer))
+	if c.OBSTokenCache != nil {
+		if expirySec, err := strconv.Atoi(parts[0]); err == nil && expirySec > 0 {
+			c.OBSTokenCache.set(token, time.Now().Add(time.Duration(expirySec)*time.Second-obsTokenBuffer))
+		}
 	}
 	return token, nil
 }

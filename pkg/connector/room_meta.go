@@ -151,6 +151,7 @@ func (lc *LineClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridgev2.
 	if err != nil {
 		return false, wrapSendError(err)
 	}
+	lc.clearMissingAvatarForChat(ctx, chatMid, picturePath)
 	msg.Portal.AvatarID = networkid.AvatarID(picturePath)
 	msg.Portal.AvatarMXC = avatarURL
 	msg.Portal.AvatarHash = sha256.Sum256(data)

@@ -3,6 +3,7 @@ package connector
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,13 +30,229 @@ import (
 const (
 	loginTooManyAttemptsReason   = "Too many login attempts"
 	loginInvalidCredentialReason = "Account ID or password is invalid"
+	missingAvatarsKVKey          = database.Key("line_missing_avatars")
+	missingAvatarTTL             = 7 * 24 * time.Hour
+	missingAvatarLimit           = 512
+	missingAvatarLoadRetryDelay  = 30 * time.Second
 )
 
 type LineConnector struct {
-	Config          Config
-	br              *bridgev2.Bridge
-	loginFinalizeMu sync.Mutex
-	directMedia     atomic.Bool
+	Config                    Config
+	br                        *bridgev2.Bridge
+	loginFinalizeMu           sync.Mutex
+	directMedia               atomic.Bool
+	avatarSemOnce             sync.Once
+	avatarSem                 chan struct{}
+	missingAvatarsSaveLock    sync.Mutex
+	missingAvatarsLock        sync.Mutex
+	missingAvatars            map[string]int64
+	missingAvatarsLoaded      bool
+	missingAvatarsLoadRetryAt time.Time
+}
+
+func (lc *LineConnector) avatarDownloadSem() chan struct{} {
+	lc.avatarSemOnce.Do(func() {
+		lc.avatarSem = make(chan struct{}, connectorAvatarDownloadConcurrency)
+	})
+	return lc.avatarSem
+}
+
+func (lc *LineConnector) hasKV() bool {
+	return lc != nil && lc.br != nil && lc.br.DB != nil && lc.br.DB.KV != nil
+}
+
+func (lc *LineConnector) loadMissingAvatarsSaveLocked(ctx context.Context) {
+	lc.missingAvatarsLock.Lock()
+	loaded := lc.missingAvatarsLoaded
+	retryAt := lc.missingAvatarsLoadRetryAt
+	lc.missingAvatarsLock.Unlock()
+	if loaded || (!retryAt.IsZero() && time.Now().Before(retryAt)) {
+		return
+	}
+	if !lc.hasKV() {
+		lc.missingAvatarsLock.Lock()
+		if lc.missingAvatars == nil {
+			lc.missingAvatars = make(map[string]int64)
+		}
+		lc.missingAvatarsLoaded = true
+		lc.missingAvatarsLock.Unlock()
+		return
+	}
+	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	raw, err := lc.br.DB.KV.GetWithError(loadCtx, missingAvatarsKVKey)
+	cancel()
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		lc.missingAvatarsLock.Lock()
+		lc.missingAvatarsLoadRetryAt = time.Now().Add(missingAvatarLoadRetryDelay)
+		lc.missingAvatarsLock.Unlock()
+		return
+	}
+	var saved map[string]int64
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &saved)
+	}
+	lc.missingAvatarsLock.Lock()
+	defer lc.missingAvatarsLock.Unlock()
+	now := time.Now().Unix()
+	if lc.missingAvatars == nil {
+		lc.missingAvatars = make(map[string]int64, len(saved))
+	}
+	for k, exp := range saved {
+		if exp > now && exp > lc.missingAvatars[k] {
+			lc.missingAvatars[k] = exp
+		}
+	}
+	lc.evictMissingAvatarsLocked(now, "")
+	lc.missingAvatarsLoaded = true
+	lc.missingAvatarsLoadRetryAt = time.Time{}
+}
+
+func (lc *LineConnector) evictMissingAvatarsLocked(now int64, keepKey string) {
+	for k, exp := range lc.missingAvatars {
+		if exp <= now {
+			delete(lc.missingAvatars, k)
+		}
+	}
+	for len(lc.missingAvatars) > missingAvatarLimit {
+		var oldestKey string
+		var oldestExp int64
+		for k, exp := range lc.missingAvatars {
+			if k == keepKey {
+				continue
+			}
+			if oldestKey == "" || exp < oldestExp {
+				oldestKey, oldestExp = k, exp
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(lc.missingAvatars, oldestKey)
+	}
+}
+
+func (lc *LineConnector) isMissingAvatar(key string) bool {
+	if lc == nil || key == "" {
+		return false
+	}
+	lc.missingAvatarsLock.Lock()
+	loaded := lc.missingAvatarsLoaded
+	retryAt := lc.missingAvatarsLoadRetryAt
+	lc.missingAvatarsLock.Unlock()
+	if !loaded && (retryAt.IsZero() || !time.Now().Before(retryAt)) {
+		lc.missingAvatarsSaveLock.Lock()
+		lc.loadMissingAvatarsSaveLocked(context.Background())
+		lc.missingAvatarsSaveLock.Unlock()
+	}
+	lc.missingAvatarsLock.Lock()
+	defer lc.missingAvatarsLock.Unlock()
+	now := time.Now().Unix()
+	exp, ok := lc.missingAvatars[key]
+	if !ok {
+		return false
+	}
+	if exp <= now {
+		delete(lc.missingAvatars, key)
+		return false
+	}
+	return true
+}
+
+func (lc *LineConnector) markMissingAvatar(ctx context.Context, key string) {
+	if lc == nil || key == "" {
+		return
+	}
+	lc.missingAvatarsSaveLock.Lock()
+	defer lc.missingAvatarsSaveLock.Unlock()
+	lc.loadMissingAvatarsSaveLocked(ctx)
+
+	lc.missingAvatarsLock.Lock()
+	now := time.Now().Unix()
+	if lc.missingAvatars == nil {
+		lc.missingAvatars = make(map[string]int64)
+	}
+	if existingExp, exists := lc.missingAvatars[key]; exists && existingExp > now {
+		lc.missingAvatarsLock.Unlock()
+		return
+	}
+	lc.missingAvatars[key] = now + int64(missingAvatarTTL/time.Second)
+	lc.evictMissingAvatarsLocked(now, key)
+	var data []byte
+	if lc.missingAvatarsLoaded && lc.hasKV() {
+		data, _ = json.Marshal(lc.missingAvatars)
+	}
+	lc.missingAvatarsLock.Unlock()
+
+	if data != nil {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		lc.br.DB.KV.Set(saveCtx, missingAvatarsKVKey, string(data))
+		cancel()
+	}
+}
+
+func (lc *LineConnector) clearMissingAvatar(ctx context.Context, key string) {
+	if lc == nil || key == "" {
+		return
+	}
+	lc.missingAvatarsLock.Lock()
+	if lc.missingAvatarsLoaded {
+		if _, exists := lc.missingAvatars[key]; !exists {
+			lc.missingAvatarsLock.Unlock()
+			return
+		}
+	}
+	lc.missingAvatarsLock.Unlock()
+
+	lc.missingAvatarsSaveLock.Lock()
+	defer lc.missingAvatarsSaveLock.Unlock()
+	lc.loadMissingAvatarsSaveLocked(ctx)
+
+	lc.missingAvatarsLock.Lock()
+	if _, exists := lc.missingAvatars[key]; !exists {
+		lc.missingAvatarsLock.Unlock()
+		return
+	}
+	delete(lc.missingAvatars, key)
+	var data []byte
+	if lc.missingAvatarsLoaded && lc.hasKV() {
+		data, _ = json.Marshal(lc.missingAvatars)
+	}
+	lc.missingAvatarsLock.Unlock()
+
+	if data != nil {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		lc.br.DB.KV.Set(saveCtx, missingAvatarsKVKey, string(data))
+		cancel()
+	}
+}
+
+func (lc *LineConnector) clearMissingAvatarPrefix(ctx context.Context, prefix string) {
+	if lc == nil || prefix == "" {
+		return
+	}
+	lc.missingAvatarsSaveLock.Lock()
+	defer lc.missingAvatarsSaveLock.Unlock()
+	lc.loadMissingAvatarsSaveLocked(ctx)
+
+	lc.missingAvatarsLock.Lock()
+	removed := false
+	for k := range lc.missingAvatars {
+		if strings.HasPrefix(k, prefix) {
+			delete(lc.missingAvatars, k)
+			removed = true
+		}
+	}
+	var data []byte
+	if removed && lc.missingAvatarsLoaded && lc.hasKV() {
+		data, _ = json.Marshal(lc.missingAvatars)
+	}
+	lc.missingAvatarsLock.Unlock()
+
+	if data != nil {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		lc.br.DB.KV.Set(saveCtx, missingAvatarsKVKey, string(data))
+		cancel()
+	}
 }
 
 var _ bridgev2.NetworkConnector = (*LineConnector)(nil)
@@ -53,6 +270,9 @@ func (lc *LineConnector) Start(ctx context.Context) error {
 	if !ok {
 		return fmt.Errorf("matrix connector does not implement MatrixConnectorWithServer")
 	}
+	lc.missingAvatarsSaveLock.Lock()
+	lc.loadMissingAvatarsSaveLocked(ctx)
+	lc.missingAvatarsSaveLock.Unlock()
 	return nil
 }
 
@@ -167,7 +387,7 @@ func (lc *LineConnector) LoadUserLogin(ctx context.Context, login *bridgev2.User
 		AccessToken:        accessToken,
 		RefreshToken:       meta.RefreshToken,
 		Mid:                meta.Mid,
-		HTTPClient:         &http.Client{Timeout: 10 * time.Second},
+		HTTPClient:         newCDNHTTPClient(),
 		legyHTTP:           line.NewHTTPClient(),
 		sessionInvalidated: meta.SessionInvalidated,
 	}
@@ -864,7 +1084,7 @@ func (ll *LineEmailLogin) finishLogin(ctx context.Context, res *line.LoginResult
 				AccessToken:  token,
 				RefreshToken: refreshToken,
 				Mid:          mid,
-				HTTPClient:   &http.Client{Timeout: 10 * time.Second},
+				HTTPClient:   newCDNHTTPClient(),
 				legyHTTP:     ll.legyHTTP(),
 			}
 			newClient.noE2EE.Store(meta.NoE2EE)
