@@ -41,6 +41,8 @@ type LineConnector struct {
 	br                                 *bridgev2.Bridge
 	loginFinalizeMu                    sync.Mutex
 	directMedia                        atomic.Bool
+	syncSemOnce                        sync.Once
+	syncSem                            chan struct{}
 	avatarSemOnce                      sync.Once
 	avatarSem                          chan struct{}
 	missingAvatarsSaveLock             sync.Mutex
@@ -51,6 +53,13 @@ type LineConnector struct {
 	missingAvatarsPendingClears        map[string]struct{}
 	missingAvatarsPendingClearPrefixes map[string]struct{}
 	missingAvatarsLoadRetryAt          time.Time
+}
+
+func (lc *LineConnector) chatSyncSem() chan struct{} {
+	lc.syncSemOnce.Do(func() {
+		lc.syncSem = make(chan struct{}, startupChatSyncConcurrency)
+	})
+	return lc.syncSem
 }
 
 func (lc *LineConnector) avatarDownloadSem() chan struct{} {

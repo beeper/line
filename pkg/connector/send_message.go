@@ -1182,6 +1182,9 @@ func (lc *LineClient) HandleMatrixAcceptMessageRequest(ctx context.Context, msg 
 	_, err := lc.callLine(ctx, func(client *line.Client) error {
 		return client.AcceptChatInvitation(reqSeq, string(msg.Portal.ID))
 	})
+	if err == nil {
+		lc.clearSelfLeave(string(msg.Portal.ID))
+	}
 	return wrapSendError(err)
 }
 

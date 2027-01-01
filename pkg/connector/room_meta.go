@@ -98,6 +98,7 @@ func (lc *LineClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.Ma
 	lc.cacheMu.Lock()
 	delete(lc.generatedGroupNameCache, chatMid)
 	lc.cacheMu.Unlock()
+	lc.bumpChatOpGen(chatMid)
 	msg.Portal.Name = name
 	msg.Portal.NameSet = true
 	return true, nil
@@ -114,6 +115,7 @@ func (lc *LineClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridgev2.
 		}); err != nil {
 			return false, wrapSendError(err)
 		}
+		lc.bumpChatOpGen(chatMid)
 		msg.Portal.AvatarID = ""
 		msg.Portal.AvatarMXC = ""
 		msg.Portal.AvatarHash = [32]byte{}
@@ -151,6 +153,7 @@ func (lc *LineClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridgev2.
 	if err != nil {
 		return false, wrapSendError(err)
 	}
+	lc.bumpChatOpGen(chatMid)
 	lc.clearMissingAvatarForChat(ctx, chatMid, picturePath)
 	msg.Portal.AvatarID = networkid.AvatarID(picturePath)
 	msg.Portal.AvatarMXC = avatarURL
