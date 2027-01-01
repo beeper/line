@@ -1096,7 +1096,7 @@ func (lc *LineClient) tryLogin(ctx context.Context) error {
 	if res.Certificate != "" {
 		staged.Certificate = res.Certificate
 	}
-	mgr, exported, keyErr := exportLoginE2EEKeys(res, lc.newAPIClient(accessToken))
+	mgr, exported, keyErr := exportLoginE2EEKeys(res, bridgeLogger(lc.UserLogin.Bridge))
 	if mgr != nil {
 		defer mgr.Close()
 		if res.Mid != "" && res.Mid == string(lc.UserLogin.ID) {
@@ -1109,7 +1109,7 @@ func (lc *LineClient) tryLogin(ctx context.Context) error {
 		}
 	}
 	if keyErr != nil {
-		if isTerminalCryptoError(keyErr) || errors.Is(keyErr, context.Canceled) || res.Mid != string(lc.UserLogin.ID) || res.Mid != meta.Mid || !shouldPreserveExistingE2EEKeys(false, meta) {
+		if isTerminalCryptoError(keyErr) || errors.Is(keyErr, context.Canceled) || res.Mid != string(lc.UserLogin.ID) || res.Mid != meta.Mid || !canPreserveExistingE2EEKeys(meta, res.E2EEKeyID, keyErr) {
 			return fmt.Errorf("refresh re-login E2EE keys: %w", keyErr)
 		}
 		mgr = nil
@@ -1173,11 +1173,16 @@ func (lc *LineClient) admitRecoveredLogin(ctx context.Context, res *line.LoginRe
 	return nil
 }
 
-func (lc *LineClient) refreshLoginE2EEKeys(res *line.LoginResult, meta *UserLoginMetadata, client *line.Client) error {
+func (lc *LineClient) refreshLoginE2EEKeys(res *line.LoginResult, meta *UserLoginMetadata, _ *line.Client) error {
 	if res.EncryptedKeyChain == "" || res.E2EEPublicKey == "" {
 		return nil
 	}
-	mgr, exported, err := exportLoginE2EEKeys(res, client)
+	var bridge *bridgev2.Bridge
+	if lc.UserLogin != nil {
+		bridge = lc.UserLogin.Bridge
+	}
+	log := bridgeLogger(bridge)
+	mgr, exported, err := exportLoginE2EEKeys(res, log)
 	if err != nil {
 		return err
 	}
@@ -1188,7 +1193,7 @@ func (lc *LineClient) refreshLoginE2EEKeys(res *line.LoginResult, meta *UserLogi
 	if lc.superseded.Load() {
 		return errLineClientSuperseded
 	}
-	if res.Mid != "" && res.Mid == meta.Mid && lc.UserLogin != nil && res.Mid == string(lc.UserLogin.ID) {
+	if res.Mid != "" && res.Mid == meta.Mid && lc.UserLogin != nil && lc.UserLogin.UserLogin != nil && res.Mid == string(lc.UserLogin.ID) {
 		exported = mergeLoginKeyMaps(meta.ExportedKeyMap, exported)
 	}
 
@@ -1204,7 +1209,7 @@ func (lc *LineClient) refreshLoginE2EEKeys(res *line.LoginResult, meta *UserLogi
 		return errLineClientSuperseded
 	}
 	lc.applyRefreshedLoginE2EEKeys(meta, res, exported)
-	lc.UserLogin.Bridge.Log.Info().Int("keys", len(exported)).Msg("Refreshed E2EE keys after re-login")
+	log.Info().Int("keys", len(exported)).Msg("Refreshed E2EE keys after re-login")
 	return nil
 }
 

@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rs/zerolog"
 	"go.mau.fi/util/configupgrade"
 	"go.mau.fi/util/l10n"
 	"go.mau.fi/util/shape"
@@ -1113,9 +1114,9 @@ func (ll *LineEmailLogin) finishLogin(ctx context.Context, res *line.LoginResult
 		meta.Email, meta.Password = ll.ExistingMetadata.Email, ll.ExistingMetadata.Password
 	}
 
-	loginManager, err := ll.fetchLoginKeys(res, meta, client)
+	loginManager, err := ll.fetchLoginKeys(res, meta)
 	if err != nil {
-		if isTerminalCryptoError(err) || errors.Is(err, context.Canceled) || line.IsLoggedOut(err) || !sameAccount || !shouldPreserveExistingE2EEKeys(false, ll.ExistingMetadata) {
+		if isTerminalCryptoError(err) || errors.Is(err, context.Canceled) || line.IsLoggedOut(err) || !sameAccount || !canPreserveExistingE2EEKeys(ll.ExistingMetadata, res.E2EEKeyID, err) {
 			return nil, err
 		}
 		if err := ll.admitLogin(ctx, res); err != nil {
@@ -1238,12 +1239,116 @@ func findReusedLineLogin(
 	return nil
 }
 
-func exportLoginE2EEKeys(res *line.LoginResult, client *line.Client) (*e2ee.Manager, map[string]string, error) {
+const maxLoggedSkippedKeyChainEntries = 16
+
+type incompleteKeyChainError struct {
+	requiredKeyID int
+	err           error
+}
+
+func (e *incompleteKeyChainError) Error() string { return e.err.Error() }
+func (e *incompleteKeyChainError) Unwrap() error { return e.err }
+
+func bridgeLogger(bridge *bridgev2.Bridge) zerolog.Logger {
+	if bridge == nil {
+		return zerolog.Nop()
+	}
+	return bridge.Log
+}
+
+func parseLoginKeyID(raw string) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(trimmed, 10, 32)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return int(id), true
+}
+
+func canPreserveExistingE2EEKeys(existing *UserLoginMetadata, rawLoginKeyID string, exportErr error) bool {
+	if !shouldPreserveExistingE2EEKeys(false, existing) {
+		return false
+	}
+	requiredKeyID, _ := parseLoginKeyID(rawLoginKeyID)
+	var incomplete *incompleteKeyChainError
+	if errors.As(exportErr, &incomplete) && incomplete.requiredKeyID > requiredKeyID {
+		requiredKeyID = incomplete.requiredKeyID
+	}
+	if requiredKeyID > 0 {
+		return e2ee.IsValidExportedKey(existing.ExportedKeyMap[strconv.Itoa(requiredKeyID)])
+	}
+	return true
+}
+
+func highestDroppedKeyID(skipped []e2ee.SkippedKeyChainEntry) (highest int, count int) {
+	for _, entry := range skipped {
+		if entry.Reason == e2ee.KeyChainSkipDuplicate {
+			continue
+		}
+		count++
+		if entry.RawKeyID > highest {
+			highest = entry.RawKeyID
+		}
+	}
+	return highest, count
+}
+
+func validateExportedLoginKeys(exported map[string]string, skipped []e2ee.SkippedKeyChainEntry, rawLoginKeyID string, log zerolog.Logger) error {
+	keyIDs := exportedKeyIDs(exported)
+	maxID := 0
+	if len(keyIDs) > 0 {
+		maxID = keyIDs[len(keyIDs)-1]
+	}
+	loginKeyID, validLoginKeyID := parseLoginKeyID(rawLoginKeyID)
+	if strings.TrimSpace(rawLoginKeyID) != "" && !validLoginKeyID {
+		log.Warn().
+			Str("login_key_id", rawLoginKeyID).
+			Msg("Login: failed to parse advertised LINE E2EE login key ID")
+	}
+	highestDropped, droppedCount := highestDroppedKeyID(skipped)
+	if loginKeyID > 0 {
+		if exported[strconv.Itoa(loginKeyID)] != "" {
+			return nil
+		}
+		for _, entry := range skipped {
+			if entry.Reason == e2ee.KeyChainSkipDuplicate {
+				continue
+			}
+			if entry.RawKeyID == loginKeyID || entry.RawKeyID <= 0 || entry.RawKeyID > maxID {
+				reqID := loginKeyID
+				if highestDropped > reqID {
+					reqID = highestDropped
+				}
+				return &incompleteKeyChainError{
+					requiredKeyID: reqID,
+					err:           fmt.Errorf("%w: login keychain missing active keyId %d after skipping %d invalid entries", ErrLoginInvalidKeychain, reqID, droppedCount),
+				}
+			}
+		}
+		log.Warn().
+			Str("login_key_id", rawLoginKeyID).
+			Ints("key_ids", keyIDs).
+			Msg("Login: LINE E2EE keychain does not contain advertised login key ID")
+		return nil
+	}
+	if highestDropped > maxID {
+		return &incompleteKeyChainError{
+			requiredKeyID: highestDropped,
+			err:           fmt.Errorf("%w: login keychain missing keyId %d after skipping %d invalid entries", ErrLoginInvalidKeychain, highestDropped, droppedCount),
+		}
+	}
+	return nil
+}
+
+func exportLoginE2EEKeys(res *line.LoginResult, log zerolog.Logger) (*e2ee.Manager, map[string]string, error) {
 	if res.EncryptedKeyChain == "" || res.E2EEPublicKey == "" {
 		return nil, nil, nil
 	}
 	var mgr *e2ee.Manager
-	if res.Attempt == nil {
+	if res.Attempt == nil || res.Attempt.Runner == nil {
 		unused, err := newE2EEManager()
 		if err != nil {
 			return nil, nil, fmt.Errorf("create E2EE manager: %w", err)
@@ -1258,10 +1363,34 @@ func exportLoginE2EEKeys(res *line.LoginResult, client *line.Client) (*e2ee.Mana
 			mgr.Close()
 		}
 	}()
-	client.LoginAttempt = res.Attempt
-	exported, err := mgr.InitFromLoginKeyChain(res.E2EEPublicKey, res.EncryptedKeyChain)
+	exported, skipped, err := mgr.InitFromLoginKeyChain(res.E2EEPublicKey, res.EncryptedKeyChain)
+	if len(skipped) > 0 {
+		loggedSkipped := skipped
+		if len(loggedSkipped) > maxLoggedSkippedKeyChainEntries {
+			loggedSkipped = loggedSkipped[:maxLoggedSkippedKeyChainEntries]
+		}
+		log.Warn().
+			Int("skipped_count", len(skipped)).
+			Int("exported_count", len(exported)).
+			Str("login_key_id", res.E2EEKeyID).
+			Interface("skipped_entries", loggedSkipped).
+			Msg("Login: skipped invalid or duplicate entries in LINE E2EE keychain")
+	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("init from login keychain: %w", err)
+		if isTerminalCryptoError(err) || errors.Is(err, e2ee.ErrLoginKeyNotInitialized) {
+			return nil, nil, fmt.Errorf("init from login keychain: %w", err)
+		}
+		reqID, _ := parseLoginKeyID(res.E2EEKeyID)
+		if highestDropped, _ := highestDroppedKeyID(skipped); highestDropped > reqID {
+			reqID = highestDropped
+		}
+		return nil, nil, &incompleteKeyChainError{
+			requiredKeyID: reqID,
+			err:           fmt.Errorf("%w: init from login keychain: %w", ErrLoginInvalidKeychain, err),
+		}
+	}
+	if err := validateExportedLoginKeys(exported, skipped, res.E2EEKeyID, log); err != nil {
+		return nil, nil, err
 	}
 	success = true
 	return mgr, exported, nil
@@ -1389,17 +1518,22 @@ func shouldPreserveExistingE2EEKeys(exportedKeys bool, existing *UserLoginMetada
 	return !exportedKeys && existing != nil && !existing.ForceFullE2EELogin && e2ee.HasUsableExportedKeys(existing.ExportedKeyMap)
 }
 
-func (ll *LineEmailLogin) fetchLoginKeys(res *line.LoginResult, meta *UserLoginMetadata, client *line.Client) (*e2ee.Manager, error) {
+func (ll *LineEmailLogin) fetchLoginKeys(res *line.LoginResult, meta *UserLoginMetadata) (*e2ee.Manager, error) {
 	if res.EncryptedKeyChain == "" || res.E2EEPublicKey == "" {
 		return nil, nil
 	}
-	mgr, exported, err := exportLoginE2EEKeys(res, client)
+	var bridge *bridgev2.Bridge
+	if ll.User != nil {
+		bridge = ll.User.Bridge
+	}
+	log := bridgeLogger(bridge)
+	mgr, exported, err := exportLoginE2EEKeys(res, log)
 	if err != nil {
 		return nil, fmt.Errorf("export login E2EE keys: %w", err)
 	}
 	applyExportedLoginE2EEKeys(meta, res, exported)
 
-	ll.User.Bridge.Log.Info().
+	log.Info().
 		Int("keys", len(exported)).
 		Ints("key_ids", exportedKeyIDs(exported)).
 		Str("login_key_id", res.E2EEKeyID).

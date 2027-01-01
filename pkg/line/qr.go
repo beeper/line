@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.mau.fi/util/shape"
@@ -295,6 +297,17 @@ func (c *Client) QRCodeLoginV2(ctx context.Context, session string) (*LoginResul
 	return res, nil
 }
 
+func extractQRMetaScalar(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case json.Number:
+		return strings.TrimSpace(x.String())
+	default:
+		return ""
+	}
+}
+
 func applyQRE2EEMeta(res *LoginResult, meta map[string]string) {
 	if len(meta) == 0 {
 		return
@@ -306,25 +319,27 @@ func applyQRE2EEMeta(res *LoginResult, meta map[string]string) {
 		res.E2EEPublicKey = meta["publicKey"]
 	}
 	if res.E2EEVersion == "" {
-		res.E2EEVersion = meta["e2eeVersion"]
+		res.E2EEVersion = strings.TrimSpace(meta["e2eeVersion"])
 	}
 	if res.E2EEKeyID == "" {
-		res.E2EEKeyID = meta["keyId"]
+		res.E2EEKeyID = strings.TrimSpace(meta["keyId"])
 	}
-	if raw := meta["e2eeInfo"]; raw != "" && (res.EncryptedKeyChain == "" || res.E2EEPublicKey == "") {
+	if raw := meta["e2eeInfo"]; raw != "" && (res.EncryptedKeyChain == "" || res.E2EEPublicKey == "" || res.E2EEKeyID == "" || res.E2EEVersion == "") {
 		var nested map[string]any
-		if json.Unmarshal([]byte(raw), &nested) == nil {
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
+		if dec.Decode(&nested) == nil && errors.Is(dec.Decode(&struct{}{}), io.EOF) {
 			if s, ok := nested["encryptedKeyChain"].(string); ok && res.EncryptedKeyChain == "" {
 				res.EncryptedKeyChain = s
 			}
 			if s, ok := nested["publicKey"].(string); ok && res.E2EEPublicKey == "" {
 				res.E2EEPublicKey = s
 			}
-			if v, ok := nested["e2eeVersion"]; ok && res.E2EEVersion == "" {
-				res.E2EEVersion = fmt.Sprint(v)
+			if res.E2EEVersion == "" {
+				res.E2EEVersion = extractQRMetaScalar(nested["e2eeVersion"])
 			}
-			if v, ok := nested["keyId"]; ok && res.E2EEKeyID == "" {
-				res.E2EEKeyID = fmt.Sprint(v)
+			if res.E2EEKeyID == "" {
+				res.E2EEKeyID = extractQRMetaScalar(nested["keyId"])
 			}
 		}
 	}
