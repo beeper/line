@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nyaruka/phonenumbers"
+	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/ptr"
 
@@ -55,7 +57,61 @@ func (lc *LineClient) HandleMatrixReadReceipt(ctx context.Context, read *bridgev
 	return err
 }
 
+var heifSupported = sync.OnceValue(func() bool {
+	_, decErr := exec.LookPath("heif-dec")
+	_, infoErr := exec.LookPath("heif-info")
+	return decErr == nil && infoErr == nil
+})
+
 func (lc *LineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
+	hasHEIF := heifSupported()
+	hasFFmpeg := ffmpeg.Supported()
+
+	imageMimes := map[string]event.CapabilitySupportLevel{
+		"image/jpeg": event.CapLevelFullySupported,
+		"image/png":  event.CapLevelFullySupported,
+		"image/gif":  event.CapLevelFullySupported,
+		"image/webp": event.CapLevelFullySupported,
+		"image/bmp":  event.CapLevelFullySupported,
+		"image/tiff": event.CapLevelFullySupported,
+	}
+	if hasHEIF {
+		imageMimes["image/heic"] = event.CapLevelFullySupported
+		imageMimes["image/heif"] = event.CapLevelFullySupported
+	}
+	stickerMimes := map[string]event.CapabilitySupportLevel{
+		"image/png":  event.CapLevelFullySupported,
+		"image/gif":  event.CapLevelFullySupported,
+		"image/webp": event.CapLevelFullySupported,
+		"image/jpeg": event.CapLevelFullySupported,
+	}
+	videoMimes := map[string]event.CapabilitySupportLevel{
+		"video/mp4":       event.CapLevelFullySupported,
+		"video/quicktime": event.CapLevelFullySupported,
+	}
+	audioMimes := map[string]event.CapabilitySupportLevel{
+		"audio/mpeg":  event.CapLevelFullySupported,
+		"audio/mp4":   event.CapLevelFullySupported,
+		"audio/x-m4a": event.CapLevelFullySupported,
+	}
+	voiceMimes := map[string]event.CapabilitySupportLevel{
+		"audio/mp4":   event.CapLevelFullySupported,
+		"audio/mpeg":  event.CapLevelFullySupported,
+		"audio/x-m4a": event.CapLevelFullySupported,
+	}
+	if hasFFmpeg {
+		for _, mime := range []string{"image/avif", "image/svg+xml", "image/jxl"} {
+			imageMimes[mime] = event.CapLevelFullySupported
+		}
+		for _, mime := range []string{"video/webm", "video/3gpp", "video/x-matroska", "video/mpeg", "video/ogg", "video/x-msvideo"} {
+			videoMimes[mime] = event.CapLevelFullySupported
+		}
+		for _, mime := range []string{"audio/ogg", "audio/aac", "audio/wav", "audio/x-wav", "audio/flac", "audio/opus", "audio/webm", "audio/amr", "audio/3gpp"} {
+			audioMimes[mime] = event.CapLevelFullySupported
+			voiceMimes[mime] = event.CapLevelFullySupported
+		}
+	}
+
 	caps := &event.RoomFeatures{
 		ID:               "dev.highest.matrix.line.capabilities.2026_12_11_v2",
 		MaxTextLength:    10000,
@@ -76,21 +132,9 @@ func (lc *LineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Port
 		},
 		File: event.FileFeatureMap{
 			event.MsgImage: {
-				Caption: event.CapLevelRejected,
-				MaxSize: handlers.BeeperMaxFileSize,
-				MimeTypes: map[string]event.CapabilitySupportLevel{
-					"image/jpeg":    event.CapLevelFullySupported,
-					"image/png":     event.CapLevelFullySupported,
-					"image/gif":     event.CapLevelFullySupported,
-					"image/webp":    event.CapLevelFullySupported,
-					"image/avif":    event.CapLevelFullySupported,
-					"image/bmp":     event.CapLevelFullySupported,
-					"image/tiff":    event.CapLevelFullySupported,
-					"image/svg+xml": event.CapLevelFullySupported,
-					"image/heic":    event.CapLevelFullySupported,
-					"image/heif":    event.CapLevelFullySupported,
-					"image/jxl":     event.CapLevelFullySupported,
-				},
+				Caption:   event.CapLevelRejected,
+				MaxSize:   handlers.BeeperMaxFileSize,
+				MimeTypes: imageMimes,
 			},
 			event.CapMsgGIF: {
 				Caption: event.CapLevelRejected,
@@ -100,14 +144,9 @@ func (lc *LineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Port
 				},
 			},
 			event.CapMsgSticker: {
-				Caption: event.CapLevelRejected,
-				MaxSize: handlers.BeeperMaxFileSize,
-				MimeTypes: map[string]event.CapabilitySupportLevel{
-					"image/png":  event.CapLevelFullySupported,
-					"image/gif":  event.CapLevelFullySupported,
-					"image/webp": event.CapLevelFullySupported,
-					"image/jpeg": event.CapLevelFullySupported,
-				},
+				Caption:   event.CapLevelRejected,
+				MaxSize:   handlers.BeeperMaxFileSize,
+				MimeTypes: stickerMimes,
 			},
 			event.MsgFile: {
 				Caption: event.CapLevelRejected,
@@ -118,56 +157,27 @@ func (lc *LineClient) GetCapabilities(ctx context.Context, portal *bridgev2.Port
 				},
 			},
 			event.MsgVideo: {
-				Caption: event.CapLevelRejected,
-				MaxSize: handlers.BeeperMaxFileSize,
-				MimeTypes: map[string]event.CapabilitySupportLevel{
-					"video/mp4":        event.CapLevelFullySupported,
-					"video/webm":       event.CapLevelFullySupported,
-					"video/quicktime":  event.CapLevelFullySupported,
-					"video/3gpp":       event.CapLevelFullySupported,
-					"video/x-matroska": event.CapLevelFullySupported,
-					"video/mpeg":       event.CapLevelFullySupported,
-					"video/ogg":        event.CapLevelFullySupported,
-					"video/x-msvideo":  event.CapLevelFullySupported,
-				},
+				Caption:   event.CapLevelRejected,
+				MaxSize:   handlers.BeeperMaxFileSize,
+				MimeTypes: videoMimes,
 			},
 			event.MsgAudio: {
-				Caption: event.CapLevelRejected,
-				MaxSize: handlers.BeeperMaxFileSize,
-				MimeTypes: map[string]event.CapabilitySupportLevel{
-					"audio/mpeg":  event.CapLevelFullySupported,
-					"audio/ogg":   event.CapLevelFullySupported,
-					"audio/mp4":   event.CapLevelFullySupported,
-					"audio/x-m4a": event.CapLevelFullySupported,
-					"audio/aac":   event.CapLevelFullySupported,
-					"audio/wav":   event.CapLevelFullySupported,
-					"audio/x-wav": event.CapLevelFullySupported,
-					"audio/flac":  event.CapLevelFullySupported,
-					"audio/opus":  event.CapLevelFullySupported,
-					"audio/webm":  event.CapLevelFullySupported,
-					"audio/amr":   event.CapLevelFullySupported,
-					"audio/3gpp":  event.CapLevelFullySupported,
-				},
+				Caption:   event.CapLevelRejected,
+				MaxSize:   handlers.BeeperMaxFileSize,
+				MimeTypes: audioMimes,
 			},
 			event.CapMsgVoice: {
-				Caption: event.CapLevelRejected,
-				MaxSize: handlers.BeeperMaxFileSize,
-				MimeTypes: map[string]event.CapabilitySupportLevel{
-					"audio/ogg":   event.CapLevelFullySupported,
-					"audio/mp4":   event.CapLevelFullySupported,
-					"audio/mpeg":  event.CapLevelFullySupported,
-					"audio/x-m4a": event.CapLevelFullySupported,
-					"audio/aac":   event.CapLevelFullySupported,
-					"audio/wav":   event.CapLevelFullySupported,
-					"audio/x-wav": event.CapLevelFullySupported,
-					"audio/flac":  event.CapLevelFullySupported,
-					"audio/opus":  event.CapLevelFullySupported,
-					"audio/webm":  event.CapLevelFullySupported,
-					"audio/amr":   event.CapLevelFullySupported,
-					"audio/3gpp":  event.CapLevelFullySupported,
-				},
+				Caption:   event.CapLevelRejected,
+				MaxSize:   handlers.BeeperMaxFileSize,
+				MimeTypes: voiceMimes,
 			},
 		},
+	}
+	if !hasHEIF {
+		caps.ID += "+noheif"
+	}
+	if !hasFFmpeg {
+		caps.ID += "+noffmpeg"
 	}
 	if portal != nil && portal.RoomType == database.RoomTypeDM && !lc.isOwnMID(string(portal.ID)) {
 		caps.ID += "+dm"
