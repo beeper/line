@@ -668,6 +668,48 @@ func (lc *LineClient) acquireAvatarSlot(ctx context.Context) (func(), error) {
 	}
 }
 
+func avatarPathShape(raw string) string {
+	pathOnly, _, hasQuery := strings.Cut(raw, "?")
+	trimmed := strings.TrimPrefix(pathOnly, "/")
+	var segs []string
+	if trimmed != "" {
+		segs = strings.Split(trimmed, "/")
+	}
+	first := "empty"
+	if len(segs) > 0 {
+		seg0 := strings.ToLower(segs[0])
+		switch {
+		case strings.HasPrefix(seg0, "0h"):
+			first = "0h"
+		case strings.HasPrefix(seg0, "0m"):
+			first = "0m"
+		case seg0 == "r", seg0 == "os", seg0 == "default":
+			first = seg0
+		default:
+			first = "other"
+		}
+	}
+	last := ""
+	if len(segs) > 1 {
+		switch segLast := strings.ToLower(segs[len(segs)-1]); segLast {
+		case "preview", "small", "large", "p", "g":
+			last = " last=" + segLast
+		default:
+			last = " last=other"
+		}
+	}
+	return fmt.Sprintf(
+		"leading_slash=%t has_scheme=%t has_query=%t segments=%d first=%s%s len=%d",
+		strings.HasPrefix(raw, "/"),
+		strings.Contains(raw, "://"),
+		hasQuery,
+		len(segs),
+		first,
+		last,
+		len(raw),
+	)
+}
+
 func (lc *LineClient) GetAvatar(ctx context.Context, id networkid.AvatarID) ([]byte, error) {
 	release, err := lc.acquireAvatarSlot(ctx)
 	if err != nil {
@@ -684,7 +726,7 @@ func (lc *LineClient) GetAvatar(ctx context.Context, id networkid.AvatarID) ([]b
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected avatar response status %d", resp.StatusCode)
+		return nil, fmt.Errorf("unexpected avatar response status %d (%s, content_type=%q)", resp.StatusCode, avatarPathShape(string(id)), resp.Header.Get("Content-Type"))
 	}
 	return io.ReadAll(resp.Body)
 }
