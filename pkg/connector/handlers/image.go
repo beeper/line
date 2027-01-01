@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.mau.fi/util/exmime"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 
@@ -38,7 +39,7 @@ func (h *Handler) ConvertImage(ctx context.Context, portal *bridgev2.Portal, int
 	} else if downloadSource.publicPath != "" {
 		sid = ""
 	}
-	width, height := lineMediaInfoDimensions(data.ContentMetadata["MEDIA_CONTENT_INFO"])
+	width, height := h.lineMediaInfoDimensions(data.ID, "MEDIA_CONTENT_INFO", data.ContentMetadata["MEDIA_CONTENT_INFO"])
 	if h.GenerateDirectMediaURI != nil {
 		directMedia, err := newDirectMedia(
 			"image", downloadSource.oid, downloadSource.publicPath, sid, downloadOptions,
@@ -90,15 +91,22 @@ func (h *Handler) ConvertImage(ctx context.Context, portal *bridgev2.Portal, int
 	downloadDuration := time.Since(dlStart)
 
 	if err != nil {
-		h.Log.Warn().
-			Err(err).
+		logErr := err
+		if downloadSource.publicPath != "" {
+			logErr = line.UnwrapURLError(err)
+		}
+		logEvt := h.Log.Warn().
+			Err(logErr).
 			Str("oid", downloadSource.oid).
 			Str("msg_id", data.ID).
 			Bool("plain_media", downloadSource.isPlainMedia).
 			Bool("public_resource", downloadSource.publicPath != "").
-			Dur("download_duration", downloadDuration).
-			Msg("Failed to download image from OBS")
-		return mediaDownloadFailure("Image", err, relatesTo)
+			Dur("download_duration", downloadDuration)
+		if downloadSource.publicPath != "" {
+			logEvt = logEvt.Str("public_url_shape", shape.URL(downloadSource.publicPath))
+		}
+		logEvt.Msg("Failed to download image from OBS")
+		return mediaDownloadFailure("Image", logErr, relatesTo)
 	}
 
 	// Decrypt encrypted media before it can reach Matrix.
@@ -106,11 +114,15 @@ func (h *Handler) ConvertImage(ctx context.Context, portal *bridgev2.Portal, int
 	imgData, err = h.decryptDownloadedMedia(imgData, decryptedBody, data.ContentMetadata, "image")
 	decryptDuration := time.Since(decryptStart)
 	if err != nil {
-		h.Log.Error().
-			Err(err).
-			Dur("download_duration", downloadDuration).
-			Dur("decrypt_duration", decryptDuration).
-			Msg("Failed to decrypt image data")
+		addMediaPayloadShape(
+			h.Log.Error().
+				Err(err).
+				Str("msg_id", data.ID).
+				Dur("download_duration", downloadDuration).
+				Dur("decrypt_duration", decryptDuration),
+			decryptedBody,
+			data.ContentMetadata,
+		).Msg("Failed to decrypt image data")
 		return nil, err
 	}
 
@@ -211,12 +223,24 @@ func lineMediaCategory(metadata map[string]string) string {
 	return info.Category
 }
 
-func lineMediaInfoDimensions(raw string) (width, height int) {
+func (h *Handler) lineMediaInfoDimensions(msgID, field, raw string) (width, height int) {
+	if raw == "" {
+		return 0, 0
+	}
 	var info struct {
 		Width  int `json:"width"`
 		Height int `json:"height"`
 	}
-	if json.Unmarshal([]byte(raw), &info) == nil && info.Width > 0 && info.Height > 0 {
+	if err := json.Unmarshal([]byte(raw), &info); err != nil {
+		h.Log.Debug().
+			Err(err).
+			Str("msg_id", msgID).
+			Str("metadata_field", field).
+			Strs("value_shape", shape.JSON([]byte(raw), 2)).
+			Msg("Failed to parse LINE media info metadata")
+		return 0, 0
+	}
+	if info.Width > 0 && info.Height > 0 {
 		return info.Width, info.Height
 	}
 	return 0, 0

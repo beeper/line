@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/util/shape"
+
 	"github.com/beeper/line/pkg/thrift"
 )
 
@@ -214,12 +216,36 @@ func (c *Client) callThrift(
 		_, reply, err = thrift.ReadCompactReply(respBody)
 	}
 	if err != nil {
+		evt := c.logger(ctx).Warn().
+			Err(err).
+			Str("path", path).
+			Str("method", method).
+			Int("body_len", len(respBody)).
+			Strs("header_keys", shape.Keys(resp.Header))
+		if trimmed := bytes.TrimSpace(respBody); len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+			evt = evt.Strs("body_shape", shape.JSON(trimmed, 2))
+		}
+		evt.Msg("Failed to decode LINE Thrift response")
 		return nil, fmt.Errorf("decode %s response (len=%d): %w", method, len(respBody), err)
 	}
 
 	if !reply.Has(0) && reply.Has(1) {
 		exc := reply.Struct(1)
+		if exc == nil {
+			c.logger(ctx).Warn().
+				Str("path", path).
+				Str("method", method).
+				Ints("reply_field_ids", reply.FieldIDs()).
+				Msg("LINE Thrift reply had non-struct exception field")
+		}
 		return nil, decodeThriftException(path, method, exc)
+	}
+	if !reply.Has(0) && len(reply) > 0 {
+		c.logger(ctx).Warn().
+			Str("path", path).
+			Str("method", method).
+			Ints("reply_field_ids", reply.FieldIDs()).
+			Msg("LINE Thrift reply contained unexpected non-zero field IDs")
 	}
 	return reply, nil
 }

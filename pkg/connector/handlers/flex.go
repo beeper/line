@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/format"
@@ -93,6 +94,28 @@ func (fc *flexComponent) collectLines(lines []flexLine) []flexLine {
 	return lines
 }
 
+func (fc *flexComponent) hasUnknownType() bool {
+	if fc == nil {
+		return false
+	}
+	switch fc.Type {
+	case "", "bubble", "carousel", "box", "text", "span", "button", "image", "icon", "video", "separator", "spacer", "filler":
+	default:
+		return true
+	}
+	for _, part := range []*flexComponent{fc.Header, fc.Hero, fc.Body, fc.Footer} {
+		if part.hasUnknownType() {
+			return true
+		}
+	}
+	for _, child := range fc.children() {
+		if child.hasUnknownType() {
+			return true
+		}
+	}
+	return false
+}
+
 func isWebURL(uri string) bool {
 	lower := strings.ToLower(uri)
 	return strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")
@@ -102,10 +125,23 @@ func isWebURL(uri string) bool {
 func (h *Handler) ConvertFlex(data line.Message, relatesTo *event.RelatesTo) (*bridgev2.ConvertedMessage, error) {
 	var root flexComponent
 	var lines []flexLine
-	if err := json.Unmarshal([]byte(data.ContentMetadata["FLEX_JSON"]), &root); err != nil {
-		h.Log.Debug().Err(err).Str("msg_id", data.ID).Msg("Failed to parse LINE Flex JSON")
+	flexJSON := data.ContentMetadata["FLEX_JSON"]
+	if err := json.Unmarshal([]byte(flexJSON), &root); err != nil {
+		h.Log.Debug().
+			Err(err).
+			Str("msg_id", data.ID).
+			Strs("flex_shape", shape.JSON([]byte(flexJSON), 3)).
+			Strs("metadata_keys", shape.Keys(data.ContentMetadata)).
+			Msg("Failed to parse LINE Flex JSON")
 	} else {
 		lines = root.collectLines(nil)
+		if len(lines) == 0 && root.hasUnknownType() {
+			h.Log.Debug().
+				Str("msg_id", data.ID).
+				Strs("flex_shape", shape.JSON([]byte(flexJSON), 3)).
+				Strs("metadata_keys", shape.Keys(data.ContentMetadata)).
+				Msg("LINE Flex message contained unknown component type")
+		}
 	}
 	if len(lines) == 0 {
 		preview := strings.TrimSpace(data.ContentMetadata["ALT_TEXT"])
@@ -158,7 +194,7 @@ func (h *Handler) ConvertUnsupported(data line.Message, text string, relatesTo *
 	h.Log.Debug().
 		Int("content_type", data.ContentType).
 		Str("msg_id", data.ID).
-		Interface("content_metadata", data.ContentMetadata).
+		Strs("metadata_keys", shape.Keys(data.ContentMetadata)).
 		Msg("Bridging unsupported LINE content type as a notice")
 	body := "Unsupported LINE message. Open LINE to view it."
 	preview := strings.TrimSpace(data.ContentMetadata["ALT_TEXT"])

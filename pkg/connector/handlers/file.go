@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 
@@ -78,7 +79,11 @@ func (h *Handler) ConvertFile(ctx context.Context, portal *bridgev2.Portal, inte
 			FileName string `json:"fileName"`
 		}
 		if err := json.Unmarshal([]byte(decryptedBody), &fileInfo); err != nil {
-			h.Log.Error().Err(err).Msg("Failed to parse file payload JSON")
+			h.Log.Error().
+				Err(err).
+				Str("msg_id", data.ID).
+				Strs("payload_shape", shape.JSON([]byte(decryptedBody), 2)).
+				Msg("Failed to parse file payload JSON")
 			return nil, fmt.Errorf("failed to parse file payload: %w", err)
 		}
 		fileName = fileInfo.FileName
@@ -86,7 +91,8 @@ func (h *Handler) ConvertFile(ctx context.Context, portal *bridgev2.Portal, inte
 
 	fileData, err = h.decryptDownloadedMedia(fileData, decryptedBody, data.ContentMetadata, "file")
 	if err != nil {
-		h.Log.Error().Err(err).Msg("Failed to decrypt file data")
+		addMediaPayloadShape(h.Log.Error().Err(err).Str("msg_id", data.ID), decryptedBody, data.ContentMetadata).
+			Msg("Failed to decrypt file data")
 		return nil, err
 	}
 

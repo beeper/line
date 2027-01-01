@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 
@@ -14,6 +15,7 @@ import (
 // ConvertLocation converts a LINE location message to a Matrix location message.
 func (h *Handler) ConvertLocation(data line.Message, decryptedBody string, relatesTo *event.RelatesTo) (*bridgev2.ConvertedMessage, error) {
 	location := data.Location
+	parseFailed := false
 	if location == nil && strings.HasPrefix(strings.TrimSpace(decryptedBody), "{") {
 		var payload struct {
 			Location *struct {
@@ -24,7 +26,13 @@ func (h *Handler) ConvertLocation(data line.Message, decryptedBody string, relat
 			} `json:"location"`
 		}
 		if err := json.Unmarshal([]byte(decryptedBody), &payload); err != nil {
-			h.Log.Warn().Err(err).Str("msg_id", data.ID).Msg("Failed to parse encrypted location payload")
+			parseFailed = true
+			h.Log.Warn().
+				Str("error_type", fmt.Sprintf("%T", err)).
+				Str("msg_id", data.ID).
+				Strs("body_shape", shape.JSON([]byte(decryptedBody), 3)).
+				Strs("metadata_keys", shape.Keys(data.ContentMetadata)).
+				Msg("Failed to parse encrypted location payload")
 		} else if loc := payload.Location; loc != nil && loc.Latitude != nil && loc.Longitude != nil {
 			lat, latErr := loc.Latitude.Float64()
 			long, longErr := loc.Longitude.Float64()
@@ -37,6 +45,15 @@ func (h *Handler) ConvertLocation(data line.Message, decryptedBody string, relat
 		}
 	}
 	if location == nil {
+		if !parseFailed {
+			evt := h.Log.Debug().
+				Str("msg_id", data.ID).
+				Strs("metadata_keys", shape.Keys(data.ContentMetadata))
+			if trimmed := strings.TrimSpace(decryptedBody); strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+				evt = evt.Strs("body_shape", shape.JSON([]byte(trimmed), 3))
+			}
+			evt.Msg("LINE location message had no usable coordinates")
+		}
 		return &bridgev2.ConvertedMessage{
 			Parts: []*bridgev2.ConvertedMessagePart{
 				{

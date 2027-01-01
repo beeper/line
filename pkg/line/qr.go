@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"time"
 
+	"go.mau.fi/util/shape"
+
 	gen "github.com/beeper/line/pkg"
 	"github.com/beeper/line/pkg/thrift"
 )
@@ -94,6 +96,9 @@ func (c *Client) StartQRLogin(ctx context.Context) (session string, qr *QRCodeRe
 
 	callback, parseErr := url.Parse(qr.CallbackURL)
 	if parseErr != nil || callback.Scheme == "" || (callback.Host == "" && callback.Path == "") {
+		c.logger(ctx).Warn().
+			Str("callback_url_shape", shape.URL(qr.CallbackURL)).
+			Msg("QR login returned an invalid callback URL")
 		return "", nil, errors.New("QR login returned an invalid callback URL")
 	}
 	publicKey, err := hex.DecodeString(secret.PublicKeyHex)
@@ -260,8 +265,28 @@ func (c *Client) QRCodeLoginV2(ctx context.Context, session string) (*LoginResul
 			res.AuthToken = res.TokenV3IssueResult.AccessToken
 		}
 	}
-	for _, fid := range []int16{10, 6} {
-		applyQRE2EEMeta(res, st.StringMap(fid))
+	meta10, meta6 := st.StringMap(10), st.StringMap(6)
+	applyQRE2EEMeta(res, meta10)
+	applyQRE2EEMeta(res, meta6)
+	if res.EncryptedKeyChain == "" || res.E2EEPublicKey == "" {
+		hasUnexpectedField := false
+		for fid := range st {
+			switch fid {
+			case 1, 2, 3, 4, 5, 6, 9, 10:
+			default:
+				hasUnexpectedField = true
+			}
+		}
+		if len(meta10) > 0 || len(meta6) > 0 || hasUnexpectedField {
+			evt := c.logger(ctx).Warn().
+				Ints("reply_field_ids", st.FieldIDs()).
+				Strs("meta10_keys", shape.Keys(meta10)).
+				Strs("meta6_keys", shape.Keys(meta6))
+			if raw := cmp.Or(meta10["e2eeInfo"], meta6["e2eeInfo"]); raw != "" {
+				evt = evt.Strs("e2ee_info_shape", shape.JSON([]byte(raw), 2))
+			}
+			evt.Msg("QR login E2EE metadata missing keychain or public key")
+		}
 	}
 	if res.AuthToken == "" {
 		return nil, errors.New("QR login returned no access token")

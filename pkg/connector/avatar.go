@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -241,7 +242,16 @@ func (lc *LineClient) avatarFromTarget(picturePath string, target avatarTarget, 
 	if remove {
 		return &bridgev2.Avatar{Remove: true}
 	}
-	if target.err != nil || lc.isMissingAvatar(target.cacheKey) {
+	if target.err != nil {
+		if lc != nil && lc.UserLogin != nil && lc.UserLogin.Bridge != nil {
+			lc.UserLogin.Bridge.Log.Debug().
+				Err(target.err).
+				Str("picture_path_shape", shape.URL(picturePath)).
+				Msg("Ignoring unsupported LINE avatar URL")
+		}
+		return nil
+	}
+	if lc.isMissingAvatar(target.cacheKey) {
 		return nil
 	}
 	return &bridgev2.Avatar{
@@ -321,7 +331,11 @@ func (lc *LineClient) fetchAvatarTarget(ctx context.Context, target avatarTarget
 	}
 	if errors.Is(err, errAvatarNotFound) && ctx.Err() == nil {
 		lc.markMissingAvatar(ctx, target.cacheKey)
-		zerolog.Ctx(ctx).Debug().Str("avatar_kind", string(target.kind)).Msg("Cached missing LINE avatar")
+		evt := zerolog.Ctx(ctx).Debug().Str("avatar_kind", string(target.kind))
+		if target.url != "" {
+			evt = evt.Str("avatar_url_shape", shape.URL(target.url))
+		}
+		evt.Msg("Cached missing LINE avatar")
 	}
 	return nil, err
 }
@@ -349,11 +363,11 @@ func (lc *LineClient) downloadPublicAvatar(ctx context.Context, target avatarTar
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.url, nil)
 	if err != nil {
-		return nil, err
+		return nil, line.UnwrapURLError(err)
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, line.UnwrapURLError(err)
 	}
 	if resp.StatusCode == http.StatusOK {
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, line.MaxAvatarDownloadBytes+1))
@@ -372,7 +386,7 @@ func (lc *LineClient) downloadPublicAvatar(ctx context.Context, target avatarTar
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 		return nil, fmt.Errorf("%w: status=%d kind=%s obs_miss=%t", errAvatarNotFound, resp.StatusCode, target.kind, obsMiss)
 	}
-	return nil, fmt.Errorf("unexpected avatar response status=%d kind=%s obs_miss=%t", resp.StatusCode, target.kind, obsMiss)
+	return nil, fmt.Errorf("unexpected avatar response status=%d kind=%s obs_miss=%t url_shape=%s", resp.StatusCode, target.kind, obsMiss, shape.URL(target.url))
 }
 
 func (lc *LineClient) downloadOBSAvatar(ctx context.Context, target avatarTarget) ([]byte, error) {

@@ -54,6 +54,10 @@ func (lq *LineQRLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 	stop := context.AfterFunc(ctx, ll.attemptCancel)
 	defer stop()
 	client := newLineAPIClientWithHTTP("", lq.login.legyHTTP())
+	if ll.User != nil {
+		log := ll.User.Log
+		client.Log = &log
+	}
 	session, qr, err := client.StartQRLogin(processCtx)
 	err = wrapLineLoginError(err)
 	ll.mu.Lock()

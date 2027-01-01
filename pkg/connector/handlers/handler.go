@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 
@@ -40,6 +41,16 @@ type Handler struct {
 
 	// DecryptMedia decrypts E2EE encrypted media data using the given key material.
 	DecryptMedia func(data []byte, keyMaterial string) ([]byte, error)
+}
+
+func addMediaPayloadShape(evt *zerolog.Event, decryptedBody string, metadata map[string]string) *zerolog.Event {
+	if len(metadata) > 0 {
+		evt = evt.Strs("metadata_keys", shape.Keys(metadata))
+	}
+	if trimmed := strings.TrimSpace(decryptedBody); strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		evt = evt.Strs("body_shape", shape.JSON([]byte(trimmed), 2))
+	}
+	return evt
 }
 
 func (h *Handler) decryptDownloadedMedia(data []byte, decryptedBody string, metadata map[string]string, kind string) ([]byte, error) {

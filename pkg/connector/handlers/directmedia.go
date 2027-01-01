@@ -205,6 +205,9 @@ func (h *Handler) DownloadDirectMedia(ctx context.Context, messageID string, met
 	var err error
 	if metadata.PublicPath != "" {
 		data, err = client.DownloadOBSPublicResource(ctx, metadata.PublicPath)
+		if err != nil {
+			err = line.UnwrapURLError(err)
+		}
 	} else {
 		if metadata.SID == "m" {
 			messageID = ""

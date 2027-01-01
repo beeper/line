@@ -17,6 +17,7 @@ import (
 
 	"go.mau.fi/util/configupgrade"
 	"go.mau.fi/util/l10n"
+	"go.mau.fi/util/shape"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -813,6 +814,16 @@ func (ll *LineEmailLogin) logLoginFailure(err error, flow string) {
 	if details.ErrorReason != "" {
 		event.Str("line_error_reason", loginLogField(details.ErrorReason))
 	}
+	var talkErr *line.TalkExceptionError
+	if errors.As(err, &talkErr) && len(talkErr.ParameterMap) > 0 {
+		event.Strs("parameter_keys", shape.Keys(talkErr.ParameterMap))
+	}
+	if !details.HasResponseFields || !details.HasErrorCode {
+		msg := err.Error()
+		if start, end := strings.IndexByte(msg, '{'), strings.LastIndexByte(msg, '}'); start >= 0 && end > start {
+			event.Strs("response_shape", shape.JSON([]byte(msg[start:end+1]), 3))
+		}
+	}
 	event.Msg("LINE login attempt failed")
 }
 
@@ -965,6 +976,10 @@ func (ll *LineEmailLogin) handleLoginResponse(ctx context.Context, res *line.Log
 		}
 		go func() {
 			client := newLineAPIClientWithHTTP("", ll.legyHTTP())
+			if ll.User != nil {
+				log := ll.User.Log
+				client.Log = &log
+			}
 			client.LoginAttempt = attempt
 			result, err := client.WaitForLogin(verifier, noE2EE)
 			if pollCtx.Err() != nil {
@@ -1016,6 +1031,14 @@ func (ll *LineEmailLogin) handleLoginResponse(ctx context.Context, res *line.Log
 		}, nil
 	}
 
+	if ll.User != nil {
+		ll.User.Log.Warn().
+			Int("login_result_type", res.Type).
+			Bool("has_verifier", res.Verifier != "").
+			Bool("has_certificate", res.Certificate != "").
+			Bool("has_token_v3", res.TokenV3IssueResult != nil).
+			Msg("Unexpected LINE login result type")
+	}
 	res.Attempt.Close()
 	return nil, fmt.Errorf("login incomplete but no PIN found in response (Type: %d, Msg: %s)", res.Type, res.Message)
 }
@@ -1061,6 +1084,10 @@ func (ll *LineEmailLogin) finishLogin(ctx context.Context, res *line.LoginResult
 	}
 
 	client := newLineAPIClientWithHTTP(token, ll.legyHTTP())
+	if ll.User != nil {
+		log := ll.User.Log
+		client.Log = &log
+	}
 	client.LoginAttempt = res.Attempt
 	profile, err := client.GetProfileContext(ctx)
 	if err != nil {
@@ -1176,7 +1203,7 @@ func (ll *LineEmailLogin) finishLogin(ctx context.Context, res *line.LoginResult
 		retireLineLogin(ll.ExistingLogin)
 	}
 
-	go newClient.Connect(context.Background())
+	go newClient.Connect(ul.Log.WithContext(context.Background()))
 
 	return &bridgev2.LoginStep{
 		Type:           bridgev2.LoginStepTypeComplete,

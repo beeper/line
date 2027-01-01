@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 )
 
 type Type byte
@@ -73,6 +74,18 @@ func (s Struct) Has(id int16) bool {
 	}
 	_, ok := s[id]
 	return ok
+}
+
+func (s Struct) FieldIDs() []int {
+	if len(s) == 0 {
+		return nil
+	}
+	ids := make([]int, 0, len(s))
+	for id := range s {
+		ids = append(ids, int(id))
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 func (s Struct) Bytes(id int16) []byte {

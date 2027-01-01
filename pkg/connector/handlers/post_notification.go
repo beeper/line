@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
@@ -63,6 +64,13 @@ func (h *Handler) ConvertPostNotification(
 			body.WriteString(albumName)
 		}
 	default:
+		line.AddSafeUpperEnumField(
+			h.Log.Debug().
+				Str("msg_id", data.ID).
+				Int("content_type", data.ContentType).
+				Strs("metadata_keys", shape.Keys(data.ContentMetadata)),
+			"service_type", data.ContentMetadata["serviceType"], false, 12,
+		).Msg("Unknown LINE post notification serviceType")
 		body.WriteString("You received a LINE post notification.")
 		if preview == "" {
 			preview = albumName
@@ -97,9 +105,22 @@ func (h *Handler) ConvertPostNotification(
 		h.Log.Warn().
 			Err(parseErr).
 			Str("msg_id", data.ID).
+			Strs("preview_medias_shape", shape.JSON([]byte(data.ContentMetadata["previewMedias"]), 3)).
+			Strs("metadata_keys", shape.Keys(data.ContentMetadata)).
 			Msg("Failed to parse LINE album preview media metadata")
 	}
 	if len(previewMedias) == 0 {
+		if rawPreview := strings.TrimSpace(data.ContentMetadata["previewMedias"]); parseErr == nil && rawPreview != "" {
+			rawCount, _ := describeAlbumPreviewMedias(data.ContentMetadata)
+			if rawCount > 0 {
+				h.Log.Debug().
+					Str("msg_id", data.ID).
+					Int("raw_preview_count", rawCount).
+					Strs("preview_medias_shape", shape.JSON([]byte(rawPreview), 3)).
+					Strs("metadata_keys", shape.Keys(data.ContentMetadata)).
+					Msg("LINE album previewMedias contained no supported preview entries")
+			}
+		}
 		return converted, nil
 	}
 	previewContext := parseAlbumPreviewContext(data.ContentMetadata)
@@ -109,11 +130,22 @@ func (h *Handler) ConvertPostNotification(
 	if !fromPreviewMedias {
 		previewContext.RawPreviewCount, previewContext.RawPreviewKinds = describeAlbumPreviewMedias(data.ContentMetadata)
 	}
+	postEndURL := strings.TrimSpace(data.ContentMetadata["postEndUrl"])
 	if previewContext.ChatID == "" {
-		h.Log.Warn().
+		evt := h.Log.Warn().
 			Str("msg_id", data.ID).
-			Msg("LINE album preview metadata is missing chatId")
+			Strs("metadata_keys", shape.Keys(data.ContentMetadata))
+		if postEndURL != "" {
+			evt = evt.Str("post_end_url_shape", shape.URL(postEndURL))
+		}
+		evt.Msg("LINE album preview metadata is missing chatId")
 		return converted, nil
+	}
+	if previewContext.AlbumID == "" && postEndURL != "" {
+		h.Log.Debug().
+			Str("msg_id", data.ID).
+			Str("post_end_url_shape", shape.URL(postEndURL)).
+			Msg("LINE album preview postEndUrl had no recognized albumId")
 	}
 	if h.NewClient == nil || intent == nil || portal == nil {
 		return nil, errors.New("album preview conversion requires LINE and Matrix media clients")

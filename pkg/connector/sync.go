@@ -18,6 +18,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/ptr"
+	"go.mau.fi/util/shape"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -3261,7 +3262,11 @@ func (lc *LineClient) pollLoopFrom(ctx context.Context, localRev int64) {
 			lc.handleOperation(ctx, op)
 			saveRevision(false)
 		default:
-			lc.UserLogin.Bridge.Log.Debug().Str("event_type", eventType).Str("data", data).Msg("Unhandled SSE event")
+			lc.UserLogin.Bridge.Log.Debug().
+				Str("event_type", eventType).
+				Int("data_len", len(data)).
+				Strs("data_shape", shape.JSON([]byte(data), 3)).
+				Msg("Unhandled SSE event")
 		}
 	}
 
@@ -3513,9 +3518,11 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 	case OpNotifiedDeleteOtherFromChat:
 		removal, ok := lc.makeNotifiedMemberRemovalEvent(op)
 		if !ok {
-			lc.UserLogin.Bridge.Log.Warn().
-				Int("op_type", op.Type).
-				Msg("Ignoring malformed notified member removal")
+			logEvt := lc.UserLogin.Bridge.Log.Warn().Int("op_type", op.Type)
+			logEvt = addOpParamShape(logEvt, "param1", op.Param1)
+			logEvt = addOpParamShape(logEvt, "param2", op.Param2)
+			logEvt = addOpParamShape(logEvt, "param3", op.Param3)
+			logEvt.Msg("Ignoring malformed notified member removal")
 			return
 		}
 		if lc.isOwnMID(op.Param3) {
@@ -3642,7 +3649,10 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 
 			param2, err := line.ParseReactionParam2(op.Param2)
 			if err != nil {
-				lc.UserLogin.Bridge.Log.Error().Err(err).Msg("Failed to parse predefined reaction param2")
+				lc.UserLogin.Bridge.Log.Error().
+					Err(err).
+					Strs("param2_shape", shape.JSON([]byte(op.Param2), 3)).
+					Msg("Failed to parse predefined reaction param2")
 				return
 			}
 
@@ -3661,7 +3671,10 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 			} else if param2.Curr.PaidReactionType != nil {
 				lc.handlePaidReaction(ctx, op, param2)
 			} else {
-				lc.UserLogin.Bridge.Log.Error().Msg("No predefined or paid reaction type found in current")
+				lc.UserLogin.Bridge.Log.Error().
+					Int("op_type", op.Type).
+					Strs("param2_shape", shape.JSON([]byte(op.Param2), 3)).
+					Msg("No predefined or paid reaction type found in current")
 			}
 		}()
 
@@ -3672,7 +3685,10 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 
 			param2, err := line.ParseReactionParam2(op.Param2)
 			if err != nil {
-				lc.UserLogin.Bridge.Log.Error().Err(err).Msg("Failed to parse reaction param2")
+				lc.UserLogin.Bridge.Log.Error().
+					Err(err).
+					Strs("param2_shape", shape.JSON([]byte(op.Param2), 3)).
+					Msg("Failed to parse reaction param2")
 				return
 			}
 
@@ -3702,7 +3718,10 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 			}
 
 			if param2.Curr.PaidReactionType == nil {
-				lc.UserLogin.Bridge.Log.Error().Msg("No paid reaction type found")
+				lc.UserLogin.Bridge.Log.Error().
+					Int("op_type", op.Type).
+					Strs("param2_shape", shape.JSON([]byte(op.Param2), 3)).
+					Msg("No paid reaction type found")
 				return
 			}
 
@@ -3728,18 +3747,34 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 		}
 
 	default:
-		logEvt := lc.UserLogin.Bridge.Log.Debug().
-			Int("op_type", op.Type).
-			Str("param1", op.Param1).
-			Str("param2", op.Param2).
-			Str("param3", op.Param3)
+		logEvt := lc.UserLogin.Bridge.Log.Debug().Int("op_type", op.Type)
+		logEvt = addOpParamShape(logEvt, "param1", op.Param1)
+		logEvt = addOpParamShape(logEvt, "param2", op.Param2)
+		logEvt = addOpParamShape(logEvt, "param3", op.Param3)
 		if op.Message != nil {
-			logEvt = logEvt.Str("msg_from", op.Message.From).
+			logEvt = logEvt.
 				Int("msg_content_type", op.Message.ContentType).
-				Interface("msg_metadata", op.Message.ContentMetadata)
+				Int("msg_to_type", op.Message.ToType).
+				Int("msg_chunk_count", len(op.Message.Chunks)).
+				Strs("msg_metadata_keys", shape.Keys(op.Message.ContentMetadata))
 		}
 		logEvt.Msg("Unhandled SSE operation")
 	}
+}
+
+func addOpParamShape(evt *zerolog.Event, name, value string) *zerolog.Event {
+	if value == "" {
+		return evt
+	}
+	evt = evt.Int(name+"_len", len(value))
+	trimmed := strings.TrimSpace(value)
+	switch {
+	case strings.HasPrefix(trimmed, "{"), strings.HasPrefix(trimmed, "["):
+		evt = evt.Strs(name+"_shape", shape.JSON([]byte(trimmed), 3))
+	case strings.HasPrefix(trimmed, "http://"), strings.HasPrefix(trimmed, "https://"):
+		evt = evt.Str(name+"_url_shape", shape.URL(trimmed))
+	}
+	return evt
 }
 
 func (lc *LineClient) refreshContact(ctx context.Context, mid string) {
@@ -4389,6 +4424,7 @@ func (lc *LineClient) handleSystemMessage(op line.Operation) bool {
 		lc.UserLogin.Bridge.Log.Debug().
 			Str("loc_key", op.Message.ContentMetadata["LOC_KEY"]).
 			Str("chat_mid", op.Message.To).
+			Strs("metadata_keys", shape.Keys(op.Message.ContentMetadata)).
 			Msg("Unhandled system message LOC_KEY")
 	}
 	return handled
@@ -4406,6 +4442,7 @@ func (lc *LineClient) queueHistoricalSystemMessage(msg *line.Message, opType int
 		lc.UserLogin.Bridge.Log.Debug().
 			Str("msg_id", msg.ID).
 			Str("loc_key", msg.ContentMetadata["LOC_KEY"]).
+			Strs("metadata_keys", shape.Keys(msg.ContentMetadata)).
 			Msg("Skipping unsupported historical system message")
 		return false
 	}

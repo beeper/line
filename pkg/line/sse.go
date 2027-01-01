@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.mau.fi/util/shape"
+
 	"github.com/beeper/line/pkg/thrift"
 )
 
@@ -65,7 +67,10 @@ func NewSSETalkException(data string) error {
 		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal([]byte(data), &parsed); err != nil || parsed.Code == nil {
-		return fmt.Errorf("SSE talkException: %s", data)
+		if dataShape := shape.JSON([]byte(data), 2); len(dataShape) > 0 {
+			return fmt.Errorf("SSE talkException (len=%d, shape=%s)", len(data), strings.Join(dataShape, ","))
+		}
+		return fmt.Errorf("SSE talkException (len=%d)", len(data))
 	}
 	name := parsed.Name
 	if name == "" {
@@ -99,14 +104,15 @@ func buildSyncCallBytes(lastRev, globalRev, individualRev int64, count int) ([]b
 	})
 }
 
-func decodeSyncResponseStruct(st thrift.Struct) *SyncResponse {
+func decodeSyncResponseStruct(st thrift.Struct) (*SyncResponse, int) {
 	res := &SyncResponse{}
 	if st == nil {
-		return res
+		return res, 0
 	}
 	if fs := st.Struct(2); fs != nil {
 		res.FullSyncNextRevision = fs.I64(2)
 	}
+	nonStructOps := 0
 	if opResp := st.Struct(1); opResp != nil {
 		res.HasMoreOps = opResp.Bool(2)
 		if ge := opResp.Struct(3); ge != nil {
@@ -118,7 +124,28 @@ func decodeSyncResponseStruct(st thrift.Struct) *SyncResponse {
 		for _, item := range opResp.List(1) {
 			if os := thrift.AsStruct(item); os != nil {
 				res.Operations = append(res.Operations, decodeOperation(os))
+			} else {
+				nonStructOps++
 			}
+		}
+	}
+	return res, nonStructOps
+}
+
+func (c *Client) decodeSyncResponse(ctx context.Context, st thrift.Struct) *SyncResponse {
+	res, nonStructOps := decodeSyncResponseStruct(st)
+	if st != nil {
+		if !st.Has(1) && !st.Has(2) && len(st) > 0 {
+			c.logger(ctx).Warn().
+				Ints("sync_field_ids", st.FieldIDs()).
+				Msg("LINE sync response contained unexpected field IDs")
+		}
+		if nonStructOps > 0 {
+			opResp := st.Struct(1)
+			c.logger(ctx).Warn().
+				Int("non_struct_ops", nonStructOps).
+				Ints("op_resp_field_ids", opResp.FieldIDs()).
+				Msg("LINE sync response contained non-struct operation entries")
 		}
 	}
 	return res
@@ -147,7 +174,7 @@ func (c *Client) Sync(ctx context.Context, lastRev, globalRev, individualRev int
 	if err != nil {
 		return nil, err
 	}
-	return decodeSyncResponseStruct(reply.Struct(0)), nil
+	return c.decodeSyncResponse(ctx, reply.Struct(0)), nil
 }
 
 func buildPushFrame(frameType byte, payload []byte) []byte {
@@ -364,11 +391,21 @@ func (c *Client) ListenSSE(ctx context.Context, localRev int64, callback func(ev
 
 			parsed, decErr := decodePushSyncPayload(chunk)
 			if decErr != nil {
+				evt := c.logger(ctx).Warn().Err(decErr).Int("payload_len", len(chunk))
+				if len(chunk) > 0 {
+					evt = evt.Uint8("first_byte", chunk[0])
+				}
+				evt.Msg("Failed to decode LINE push sync payload")
 				return fmt.Errorf("decode push sync payload: %w", decErr)
 			}
 
 			if !parsed.Has(0) && parsed.Has(1) {
 				exc := parsed.Struct(1)
+				if exc == nil {
+					c.logger(ctx).Warn().
+						Ints("reply_field_ids", parsed.FieldIDs()).
+						Msg("LINE push sync reply had non-struct exception field")
+				}
 				excJSON, _ := json.Marshal(map[string]any{
 					"name":   "TalkException",
 					"code":   int(exc.I32(1)),
@@ -377,8 +414,13 @@ func (c *Client) ListenSSE(ctx context.Context, localRev int64, callback func(ev
 				callback("talkException", string(excJSON))
 				continue
 			}
+			if !parsed.Has(0) && len(parsed) > 0 {
+				c.logger(ctx).Warn().
+					Ints("reply_field_ids", parsed.FieldIDs()).
+					Msg("LINE push sync reply contained unexpected non-zero field IDs")
+			}
 
-			syncResp := decodeSyncResponseStruct(parsed.Struct(0))
+			syncResp := c.decodeSyncResponse(ctx, parsed.Struct(0))
 			if syncResp.FullSyncNextRevision > 0 {
 				localRev = syncResp.FullSyncNextRevision
 				fsJSON, _ := json.Marshal(map[string]string{
@@ -426,6 +468,12 @@ func (c *Client) ListenSSE(ctx context.Context, localRev int64, callback func(ev
 					return err
 				}
 			}
+
+		default:
+			c.logger(ctx).Debug().
+				Uint8("frame_type", frameType).
+				Int("payload_len", len(payload)).
+				Msg("Ignoring unknown LINE push frame type")
 		}
 	}
 }
@@ -436,9 +484,13 @@ func decodePushSyncPayload(data []byte) (thrift.Struct, error) {
 			return st, nil
 		}
 	}
-	if st, err := thrift.ReadMoreCompact(data); err == nil {
+	st, tmcErr := thrift.ReadMoreCompact(data)
+	if tmcErr == nil {
 		return st, nil
 	}
-	_, st, err := thrift.ReadCompactReply(data)
-	return st, err
+	_, st, compactErr := thrift.ReadCompactReply(data)
+	if compactErr == nil {
+		return st, nil
+	}
+	return nil, errors.Join(tmcErr, compactErr)
 }

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 
@@ -68,6 +69,12 @@ func (h *Handler) ConvertCall(data line.Message, relatesTo *event.RelatesTo, fro
 				body = "Group call ended"
 			}
 		default:
+			line.AddSafeUpperEnumField(
+				h.Log.Debug().
+					Str("msg_id", data.ID).
+					Strs("metadata_keys", shape.Keys(data.ContentMetadata)),
+				"gc_evt_type", data.ContentMetadata["GC_EVT_TYPE"], false, 12,
+			).Msg("Ignoring unsupported LINE group call event type")
 			return nil, nil
 		}
 	case duration > 0:

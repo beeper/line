@@ -50,8 +50,8 @@ func (h *Handler) ConvertVideo(ctx context.Context, portal *bridgev2.Portal, int
 	}
 	downloadOptions := lineOBSDownloadOptions(data.ContentMetadata, isPlainMedia)
 	talkMetaMessageID := obsTalkMetaMessageID(data.ID, isPlainMedia)
-	width, height := lineMediaInfoDimensions(data.ContentMetadata["MEDIA_CONTENT_INFO"])
-	thumbWidth, thumbHeight := lineMediaInfoDimensions(data.ContentMetadata["MEDIA_THUMB_INFO"])
+	width, height := h.lineMediaInfoDimensions(data.ID, "MEDIA_CONTENT_INFO", data.ContentMetadata["MEDIA_CONTENT_INFO"])
+	thumbWidth, thumbHeight := h.lineMediaInfoDimensions(data.ID, "MEDIA_THUMB_INFO", data.ContentMetadata["MEDIA_THUMB_INFO"])
 	if h.GenerateDirectMediaURI != nil {
 		directMedia, err := newDirectMedia(
 			"video", oid, "", sid, downloadOptions, decryptedBody, data.ContentMetadata,
@@ -99,7 +99,8 @@ func (h *Handler) ConvertVideo(ctx context.Context, portal *bridgev2.Portal, int
 
 	videoData, err = h.decryptDownloadedMedia(videoData, decryptedBody, data.ContentMetadata, "video")
 	if err != nil {
-		h.Log.Error().Err(err).Msg("Failed to decrypt video data")
+		addMediaPayloadShape(h.Log.Error().Err(err).Str("msg_id", data.ID), decryptedBody, data.ContentMetadata).
+			Msg("Failed to decrypt video data")
 		return nil, err
 	}
 
