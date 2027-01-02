@@ -341,9 +341,12 @@ func (lc *LineClient) ensurePeerKeyByID(ctx context.Context, mid string, keyID i
 	return pk.raw, pk.pub, nil
 }
 
-func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Message) {
+func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Message) error {
 	if lc.E2EE == nil || len(msg.Chunks) < 5 {
-		return
+		return nil
+	}
+	if abortErr := lc.decryptAbortError(ctx, nil); abortErr != nil {
+		return abortErr
 	}
 
 	// If we receive an encrypted message from a peer we cached as noE2EE,
@@ -364,35 +367,41 @@ func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Mes
 	senderKeyID, err1 := e2ee.DecodeKeyID(msg.Chunks[len(msg.Chunks)-2])
 	if err1 != nil {
 		lc.UserLogin.Bridge.Log.Warn().Err(err1).Msg("Failed to decode sender key ID")
-		return
+		return nil
 	}
 	myRaw, _, errMy := lc.E2EE.MyKeyIDs()
 	if errMy != nil {
+		if abortErr := lc.decryptAbortError(ctx, errMy); abortErr != nil {
+			return abortErr
+		}
 		lc.UserLogin.Bridge.Log.Warn().Err(errMy).Msg("Failed to get own key IDs")
-		return
+		return nil
 	}
 
 	// For group messages, chunks are [first, body, tag, senderKeyID, groupKeyID].
 	// We only need the sender's public key to create the decryption channel.
 	if ToType(msg.ToType) == ToRoom || ToType(msg.ToType) == ToGroup {
 		if (msg.From == "" || lc.isOwnMid(msg.From)) && lc.E2EE.IsMyKey(senderKeyID) {
-			return
+			return nil
 		}
 		if lc.E2EE.HasMemberPublicKey(msg.From, senderKeyID) {
-			return
+			return nil
 		}
 		lc.UserLogin.Bridge.Log.Debug().Int("peer_key_id", senderKeyID).Str("peer_mid", msg.From).Msg("Fetching peer public key for group decrypt")
 		if _, _, err := lc.ensurePeerKeyByID(ctx, msg.From, senderKeyID); err != nil {
+			if abortErr := lc.decryptAbortError(ctx, err); abortErr != nil {
+				return abortErr
+			}
 			lc.UserLogin.Bridge.Log.Warn().Err(err).Str("peer", msg.From).Int("key_id", senderKeyID).Msg("Failed to fetch sender peer key for group decrypt")
 		}
-		return
+		return nil
 	}
 
 	// 1:1 message handling
 	receiverKeyID, err2 := e2ee.DecodeKeyID(msg.Chunks[len(msg.Chunks)-1])
 	if err2 != nil {
 		lc.UserLogin.Bridge.Log.Warn().Err(err2).Msg("Failed to decode receiver key ID")
-		return
+		return nil
 	}
 	peerRaw := senderKeyID
 	peerMid := msg.From
@@ -404,16 +413,23 @@ func (lc *LineClient) ensurePeerKeyForMessage(ctx context.Context, msg *line.Mes
 		peerMid = msg.To
 	}
 	if peerRaw == 0 || peerRaw == myRaw {
-		return
+		return nil
 	}
 	if lc.E2EE.HasPeerPublicKey(peerRaw) {
-		return
+		return nil
 	}
 	lc.UserLogin.Bridge.Log.Debug().Int("peer_key_id", peerRaw).Str("peer_mid", peerMid).Msg("Fetching peer public key for decrypt")
 	if _, _, err := lc.ensurePeerKeyByID(ctx, peerMid, peerRaw); err != nil {
+		if abortErr := lc.decryptAbortError(ctx, err); abortErr != nil {
+			return abortErr
+		}
 		lc.UserLogin.Bridge.Log.Debug().Err(err).Int("key_id", peerRaw).Msg("ensurePeerKeyByID failed, trying NegotiateE2EEPublicKey")
 		if _, _, err2 := lc.ensurePeerKey(ctx, peerMid); err2 != nil {
+			if abortErr := lc.decryptAbortError(ctx, err2); abortErr != nil {
+				return abortErr
+			}
 			lc.UserLogin.Bridge.Log.Warn().Err(err2).Str("peer", peerMid).Int("key_id", peerRaw).Msg("Failed to fetch peer key for decrypt")
 		}
 	}
+	return nil
 }

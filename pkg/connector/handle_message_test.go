@@ -382,9 +382,9 @@ func TestDecryptMessageBodySkipsGeneratedFallbackWhenDecryptUnavailable(t *testi
 		Chunks: []string{"encrypted"},
 	}
 
-	bodyText, unwrappedText, decryptionFailed := (&LineClient{}).decryptMessageBody(msg, "chat-mid", int(OpReceiveMessage))
-	if bodyText != "" || unwrappedText != "" || !decryptionFailed {
-		t.Fatalf("decryptMessageBody returned body=%q unwrapped=%q failed=%v, want empty strings and failed=true", bodyText, unwrappedText, decryptionFailed)
+	bodyText, unwrappedText, decryptionFailed, err := (&LineClient{}).decryptMessageBody(t.Context(), msg, "chat-mid", int(OpReceiveMessage))
+	if err != nil || bodyText != "" || unwrappedText != "" || !decryptionFailed {
+		t.Fatalf("decryptMessageBody returned body=%q unwrapped=%q failed=%v err=%v, want empty strings, failed=true, err=nil", bodyText, unwrappedText, decryptionFailed, err)
 	}
 }
 
@@ -394,9 +394,9 @@ func TestDecryptMessageBodyTreatsLineFallbackAsEncryptedFailure(t *testing.T) {
 		Chunks: []string{"encrypted"},
 	}
 
-	bodyText, unwrappedText, decryptionFailed := (&LineClient{}).decryptMessageBody(msg, "chat-mid", int(OpReceiveMessage))
-	if bodyText != "" || unwrappedText != "" || !decryptionFailed {
-		t.Fatalf("decryptMessageBody returned body=%q unwrapped=%q failed=%v, want empty strings and failed=true", bodyText, unwrappedText, decryptionFailed)
+	bodyText, unwrappedText, decryptionFailed, err := (&LineClient{}).decryptMessageBody(t.Context(), msg, "chat-mid", int(OpReceiveMessage))
+	if err != nil || bodyText != "" || unwrappedText != "" || !decryptionFailed {
+		t.Fatalf("decryptMessageBody returned body=%q unwrapped=%q failed=%v err=%v, want empty strings, failed=true, err=nil", bodyText, unwrappedText, decryptionFailed, err)
 	}
 }
 
@@ -405,9 +405,9 @@ func TestDecryptMessageBodyKeepsFallbackTextWithoutEncryptedChunks(t *testing.T)
 		Text: lineDecryptFallbackText,
 	}
 
-	bodyText, unwrappedText, decryptionFailed := (&LineClient{}).decryptMessageBody(msg, "chat-mid", int(OpReceiveMessage))
-	if bodyText != lineDecryptFallbackText || unwrappedText != lineDecryptFallbackText || decryptionFailed {
-		t.Fatalf("decryptMessageBody returned body=%q unwrapped=%q failed=%v, want fallback text and failed=false", bodyText, unwrappedText, decryptionFailed)
+	bodyText, unwrappedText, decryptionFailed, err := (&LineClient{}).decryptMessageBody(t.Context(), msg, "chat-mid", int(OpReceiveMessage))
+	if err != nil || bodyText != lineDecryptFallbackText || unwrappedText != lineDecryptFallbackText || decryptionFailed {
+		t.Fatalf("decryptMessageBody returned body=%q unwrapped=%q failed=%v err=%v, want fallback text, failed=false, err=nil", bodyText, unwrappedText, decryptionFailed, err)
 	}
 }
 

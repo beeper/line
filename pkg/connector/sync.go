@@ -1374,6 +1374,9 @@ func (lc *LineClient) queueUnblockedDMRestore(ctx context.Context, mid, reason s
 // bridged message); backward fetches page through older history from the
 // cursor, like the LINE client's getPreviousMessagesV2WithRequest scrolling.
 func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
+	if abortErr := lc.decryptAbortError(ctx, nil); abortErr != nil {
+		return nil, abortErr
+	}
 	chatMID := string(params.Portal.PortalKey.ID)
 	var unblockState *unblockBackfillState
 	manualUnblockBackfill, _ := ctx.Value(manualUnblockBackfillContextKey{}).(bool)
@@ -1433,11 +1436,11 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 	// LINE returns newest-first; backfill wants oldest-first.
 	backfillMsgs := make([]*bridgev2.BackfillMessage, 0, len(msgs))
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if ctx.Err() != nil {
+		if abortErr := lc.decryptAbortError(ctx, nil); abortErr != nil {
 			if unblockState != nil {
 				unblockState.complete()
 			}
-			return nil, ctx.Err()
+			return nil, abortErr
 		}
 		msg := msgs[i]
 		if lc.shouldSkipDeletedChat(chatMID, msg.ID) {
@@ -1492,11 +1495,11 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 
 		converted, err := lc.convertBackfillMessage(ctx, params.Portal, convertMsg)
 		if err != nil {
-			if ctx.Err() != nil {
+			if abortErr := lc.decryptAbortError(ctx, err); abortErr != nil {
 				if unblockState != nil {
 					unblockState.complete()
 				}
-				return nil, ctx.Err()
+				return nil, abortErr
 			}
 			lc.UserLogin.Bridge.Log.Warn().Err(err).Str("msg_id", msg.ID).Str("chat_mid", chatMID).Msg("Failed to convert message for backfill")
 			converted = lc.unavailableBackfillMessage(msg)
@@ -1579,6 +1582,12 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 			}
 		}
 	}
+	if abortErr := lc.decryptAbortError(ctx, nil); abortErr != nil {
+		if unblockState != nil {
+			unblockState.complete()
+		}
+		return nil, abortErr
+	}
 	return &bridgev2.FetchMessagesResponse{
 		Messages:         backfillMsgs,
 		Cursor:           cursor,
@@ -1641,7 +1650,10 @@ func (lc *LineClient) convertBackfillMessage(ctx context.Context, portal *bridge
 	if msg.From == lc.Mid {
 		opType = OpSendMessage
 	}
-	bodyText, unwrappedText, decryptionFailed := lc.decryptMessageBody(msg, string(portal.ID), int(opType))
+	bodyText, unwrappedText, decryptionFailed, err := lc.decryptMessageBody(ctx, msg, string(portal.ID), int(opType))
+	if err != nil {
+		return nil, err
+	}
 	converted, err := lc.convertLineMessage(ctx, portal, intent, *msg, bodyText, unwrappedText, decryptionFailed)
 	if err != nil || converted == nil {
 		return nil, err
