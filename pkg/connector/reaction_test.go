@@ -892,3 +892,18 @@ func TestResolveReactionSenderMID(t *testing.T) {
 		})
 	}
 }
+
+func TestSticonReactionType(t *testing.T) {
+	typ := sticonReactionType(&lineSticker{ProductID: "5bff483f040ab1c34cc33880", ID: "033", Version: "2", Sticon: true})
+	ref, err := newLineReactionRef(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := ref.reactionType().PaidReactionType
+	if p == nil || p.ProductID != "5bff483f040ab1c34cc33880" || p.EmojiID != "033" || p.ResourceType != 1 || p.Version != 2 {
+		t.Fatalf("paid reaction = %+v", p)
+	}
+	if animated := sticonReactionType(&lineSticker{ProductID: "p", ID: "001", Version: "1", Option: "A"}); animated.PaidReactionType.ResourceType != 2 {
+		t.Fatalf("animated resource type = %d", animated.PaidReactionType.ResourceType)
+	}
+}

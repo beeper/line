@@ -41,6 +41,10 @@ type Handler struct {
 
 	// DecryptMedia decrypts E2EE encrypted media data using the given key material.
 	DecryptMedia func(data []byte, keyMaterial string) ([]byte, error)
+
+	// RememberSticon records which LINE emoji an uploaded MXC came from, so the
+	// same image can be sent back to LINE as that emoji.
+	RememberSticon func(ctx context.Context, mxc string, productID, sticonID string)
 }
 
 func addMediaPayloadShape(evt *zerolog.Event, decryptedBody string, metadata map[string]string) *zerolog.Event {
