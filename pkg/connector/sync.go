@@ -24,6 +24,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
+	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
@@ -1374,11 +1375,20 @@ func (lc *LineClient) queueUnblockedDMRestore(ctx context.Context, mid, reason s
 // bridged message); backward fetches page through older history from the
 // cursor, like the LINE client's getPreviousMessagesV2WithRequest scrolling.
 func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
+	portalCtx := ctx
+	fetchCtx, cancelFetch := lc.withClientContext(ctx)
+	defer cancelFetch()
 	chatMID := string(params.Portal.PortalKey.ID)
 	var unblockState *unblockBackfillState
-	manualUnblockBackfill, _ := ctx.Value(manualUnblockBackfillContextKey{}).(bool)
+	manualUnblockBackfill, _ := fetchCtx.Value(manualUnblockBackfillContextKey{}).(bool)
 	if params.Forward {
 		unblockState = lc.getUnblockBackfill(chatMID)
+	}
+	if abortErr := lc.decryptAbortError(fetchCtx, nil); abortErr != nil {
+		if manualUnblockBackfill && unblockState != nil {
+			unblockState.complete()
+		}
+		return nil, abortErr
 	}
 	if unblockState != nil && !manualUnblockBackfill {
 		capabilities := lc.UserLogin.Bridge.Matrix.GetCapabilities()
@@ -1392,6 +1402,12 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 			return &bridgev2.FetchMessagesResponse{HasMore: false, MarkRead: true}, nil
 		}
 	}
+	releaseUnblock := unblockState != nil
+	defer func() {
+		if releaseUnblock {
+			unblockState.complete()
+		}
+	}()
 	limit := params.Count
 	if limit <= 0 {
 		limit = startupBackfillMessageLimit
@@ -1401,15 +1417,15 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 	var hasMore bool
 	var err error
 	if params.Forward {
-		msgs, err = lc.fetchMessagesSince(ctx, chatMID, params.AnchorMessage, limit)
+		msgs, err = lc.fetchMessagesSince(fetchCtx, chatMID, params.AnchorMessage, limit)
 	} else if end, ok := backfillCursorEnd(params); ok {
-		msgs, hasMore, err = lc.fetchMessagesBefore(ctx, chatMID, end, limit)
+		msgs, hasMore, err = lc.fetchMessagesBefore(fetchCtx, chatMID, end, limit)
 	} else {
 		return &bridgev2.FetchMessagesResponse{HasMore: false}, nil
 	}
 	if err != nil {
-		if unblockState != nil {
-			unblockState.complete()
+		if abortErr := lc.decryptAbortError(fetchCtx, err); abortErr != nil {
+			return nil, abortErr
 		}
 		return nil, fmt.Errorf("failed to fetch messages for backfill: %w", err)
 	}
@@ -1433,11 +1449,8 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 	// LINE returns newest-first; backfill wants oldest-first.
 	backfillMsgs := make([]*bridgev2.BackfillMessage, 0, len(msgs))
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if ctx.Err() != nil {
-			if unblockState != nil {
-				unblockState.complete()
-			}
-			return nil, ctx.Err()
+		if abortErr := lc.decryptAbortError(fetchCtx, nil); abortErr != nil {
+			return nil, abortErr
 		}
 		msg := msgs[i]
 		if lc.shouldSkipDeletedChat(chatMID, msg.ID) {
@@ -1453,7 +1466,7 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		}
 		if isCallMessage(msg) {
 			if params.Forward {
-				if existing, err := lc.UserLogin.Bridge.DB.Message.GetFirstPartByID(ctx, lc.UserLogin.ID, networkid.MessageID(msg.ID)); err == nil && existing != nil {
+				if existing, err := lc.UserLogin.Bridge.DB.Message.GetFirstPartByID(fetchCtx, lc.UserLogin.ID, networkid.MessageID(msg.ID)); err == nil && existing != nil {
 					continue
 				}
 			}
@@ -1490,13 +1503,10 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 			convertMsg = &msgCopy
 		}
 
-		converted, err := lc.convertBackfillMessage(ctx, params.Portal, convertMsg)
+		converted, err := lc.convertBackfillMessage(fetchCtx, params.Portal, convertMsg)
 		if err != nil {
-			if ctx.Err() != nil {
-				if unblockState != nil {
-					unblockState.complete()
-				}
-				return nil, ctx.Err()
+			if abortErr := lc.decryptAbortError(fetchCtx, err); abortErr != nil {
+				return nil, abortErr
 			}
 			lc.UserLogin.Bridge.Log.Warn().Err(err).Str("msg_id", msg.ID).Str("chat_mid", chatMID).Msg("Failed to convert message for backfill")
 			converted = lc.unavailableBackfillMessage(msg)
@@ -1544,7 +1554,7 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 		for _, msg := range backfillMsgs {
 			ids = append(ids, msg.ID)
 		}
-		completeCallback = func() { lc.queueCompletedBackfillReceipts(ctx, chatMID, ids) }
+		completeCallback = func() { lc.queueCompletedBackfillReceipts(portalCtx, chatMID, ids) }
 	}
 	if params.Forward && (len(foldedEndIDs) > 0 || openBackfillCallID != "" || latestDirectCallTs > 0 || pendingLiveCallEnd != nil) {
 		prevComplete := completeCallback
@@ -1567,7 +1577,7 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 					changed = true
 				}
 				if changed {
-					_ = portal.Save(ctx)
+					_ = portal.Save(portalCtx)
 				}
 			}
 			if pendingLiveCallEnd != nil {
@@ -1575,10 +1585,16 @@ func (lc *LineClient) FetchMessages(ctx context.Context, params bridgev2.FetchMe
 				if pendingLiveCallEnd.From == lc.Mid {
 					opType = OpSendMessage
 				}
-				go lc.queueIncomingMessageWithCallTarget(pendingLiveCallEnd, int(opType), pendingLiveCallTarget)
+				go func() {
+					_, _ = lc.queueIncomingMessageWithCallTarget(portalCtx, pendingLiveCallEnd, int(opType), pendingLiveCallTarget)
+				}()
 			}
 		}
 	}
+	if abortErr := lc.decryptAbortError(fetchCtx, nil); abortErr != nil {
+		return nil, abortErr
+	}
+	releaseUnblock = false
 	return &bridgev2.FetchMessagesResponse{
 		Messages:         backfillMsgs,
 		Cursor:           cursor,
@@ -1641,7 +1657,10 @@ func (lc *LineClient) convertBackfillMessage(ctx context.Context, portal *bridge
 	if msg.From == lc.Mid {
 		opType = OpSendMessage
 	}
-	bodyText, unwrappedText, decryptionFailed := lc.decryptMessageBody(msg, string(portal.ID), int(opType))
+	bodyText, unwrappedText, decryptionFailed, err := lc.decryptMessageBody(ctx, msg, string(portal.ID), int(opType))
+	if err != nil {
+		return nil, err
+	}
 	converted, err := lc.convertLineMessage(ctx, portal, intent, *msg, bodyText, unwrappedText, decryptionFailed)
 	if err != nil || converted == nil {
 		return nil, err
@@ -1659,7 +1678,7 @@ func (lc *LineClient) convertBackfillMessage(ctx context.Context, portal *bridge
 func (lc *LineClient) fetchMessagesSince(ctx context.Context, chatMID string, anchor *database.Message, limit int) ([]*line.Message, error) {
 	firstCount := min(limit, backfillPageSize)
 	client, page, err := callLineResult(lc, ctx, func(client *line.Client) ([]*line.Message, error) {
-		return client.GetRecentMessagesV2(chatMID, firstCount)
+		return client.GetRecentMessagesV2Context(ctx, chatMID, firstCount)
 	})
 	if err != nil {
 		return nil, err
@@ -1879,7 +1898,7 @@ func collectStartupBackfillChatMIDs(messageBoxes []line.MessageBox, memberChatMI
 func (lc *LineClient) backfillRecentMessages(ctx context.Context, chatMID string, limit int) (bool, []networkid.MessageID) {
 	start := time.Now()
 	_, msgs, err := callLineResult(lc, ctx, func(client *line.Client) ([]*line.Message, error) {
-		return client.GetRecentMessagesV2(chatMID, limit)
+		return client.GetRecentMessagesV2Context(ctx, chatMID, limit)
 	})
 	if err != nil {
 		lc.UserLogin.Bridge.Log.Warn().Err(err).Str("chat_mid", chatMID).Msg("Failed to fetch recent messages")
@@ -1932,7 +1951,12 @@ func (lc *LineClient) backfillRecentMessages(ctx context.Context, chatMID string
 		if ContentType(msg.ContentType) == ContentSystem {
 			didQueue = lc.queueHistoricalSystemMessage(msg, int(opType))
 		} else if !lc.backfillEnabled() {
-			didQueue = lc.queueIncomingMessage(msg, int(opType))
+			var err error
+			didQueue, err = lc.queueIncomingMessage(ctx, msg, int(opType))
+			if err != nil {
+				lc.UserLogin.Bridge.Log.Debug().Err(err).Str("chat_mid", chatMID).Str("msg_id", msg.ID).Msg("Aborted recent-message backfill")
+				return systemEvents > 0, queuedMessages
+			}
 		}
 		if didQueue {
 			queued++
@@ -2733,7 +2757,7 @@ func (lc *LineClient) cacheGroupMembersFromRecentMessages(ctx context.Context, c
 		return
 	}
 	_, msgs, err := callLineResult(lc, ctx, func(client *line.Client) ([]*line.Message, error) {
-		return client.GetRecentMessagesV2(chatMid, 50)
+		return client.GetRecentMessagesV2Context(ctx, chatMid, 50)
 	})
 	if err != nil {
 		lc.UserLogin.Bridge.Log.Debug().Err(err).Str("chat_mid", chatMid).Msg("Failed to fetch recent messages for group member cache")
@@ -3180,6 +3204,9 @@ func (lc *LineClient) pollLoopFrom(ctx context.Context, localRev int64) {
 	sseDisconnected := false
 	var backoff, requestedBackoff reconnectBackoff
 	handler := func(eventType, data string) {
+		if listenCtx.Err() != nil {
+			return
+		}
 		backoff.reset()
 		if eventType != "talkException" {
 			liveAt = time.Now()
@@ -3254,12 +3281,23 @@ func (lc *LineClient) pollLoopFrom(ctx context.Context, localRev int64) {
 				return
 			}
 
+			prevRev := localRev
 			rev, _ := op.Revision.Int64()
 			if rev > localRev {
 				localRev = rev
 			}
 
-			lc.handleOperation(ctx, op)
+			if !lc.handleOperation(ctx, op) {
+				localRev = prevRev
+				if ctx.Err() == nil && !lc.superseded.Load() && !lc.isSessionInvalidated() && lc.UserLogin.BridgeState != nil {
+					lc.UserLogin.BridgeState.Send(status.BridgeState{
+						StateEvent: status.StateUnknownError,
+						Error:      "line-e2ee-init-failed",
+					})
+				}
+				cancelListen(errSSEStop)
+				return
+			}
 			saveRevision(false)
 		default:
 			lc.UserLogin.Bridge.Log.Debug().
@@ -3429,12 +3467,15 @@ func (lc *LineClient) handleReceiveAuthError(ctx context.Context, failedClient *
 	return false
 }
 
-func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
+func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) bool {
+	if ctx.Err() != nil || lc.superseded.Load() || lc.isSessionInvalidated() {
+		return false
+	}
 	opType := OperationType(op.Type)
 
 	if opType == OpPredefinedReaction || opType == OpReaction {
 		if lc.consumeSentReqSeq(op.ReqSeq) {
-			return
+			return true
 		}
 	}
 
@@ -3444,7 +3485,7 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 		if ok {
 			delete(lc.sentReqSeqs, op.ReqSeq)
 			lc.reqSeqMu.Unlock()
-			return
+			return true
 		}
 		lc.reqSeqMu.Unlock()
 	}
@@ -3507,7 +3548,7 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 		if ok {
 			delete(lc.sentReqSeqs, op.ReqSeq)
 			lc.reqSeqMu.Unlock()
-			return
+			return true
 		}
 		lc.reqSeqMu.Unlock()
 		lc.handleChatRemovedElsewhere(ctx, op)
@@ -3523,7 +3564,7 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 			logEvt = addOpParamShape(logEvt, "param2", op.Param2)
 			logEvt = addOpParamShape(logEvt, "param3", op.Param3)
 			logEvt.Msg("Ignoring malformed notified member removal")
-			return
+			return true
 		}
 		if lc.isOwnMID(op.Param3) {
 			lc.recordSelfLeave(op.Param1)
@@ -3559,7 +3600,7 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 	case OpRejectChatInvitation:
 		lc.recordSelfLeave(op.Param1)
 		if lc.consumeSentReqSeq(op.ReqSeq) {
-			return
+			return true
 		}
 		lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, &simplevent.ChatDelete{
 			EventMeta: simplevent.EventMeta{
@@ -3732,17 +3773,18 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 		if op.Message != nil {
 			isOBSMedia := isOBSMediaContentType(ContentType(op.Message.ContentType))
 			if (opType == OpSendMessage && isOBSMedia) || (opType == OpSendContent && !isOBSMedia) {
-				return
+				return true
 			}
 			chatMID := portalMIDForMessage(op.Message, op.Type)
 			if lc.shouldSkipDeletedChat(chatMID, op.Message.ID) {
-				return
+				return true
 			}
 			lc.noteActiveMessageBox(chatMID, op.Message.ID)
 			if ContentType(op.Message.ContentType) == ContentSystem {
 				lc.handleSystemMessage(op)
-			} else {
-				lc.queueIncomingMessage(op.Message, op.Type)
+			} else if _, err := lc.queueIncomingMessage(ctx, op.Message, op.Type); err != nil {
+				lc.UserLogin.Bridge.Log.Warn().Err(err).Str("msg_id", op.Message.ID).Str("chat_mid", chatMID).Msg("Aborted incoming message handling")
+				return false
 			}
 		}
 
@@ -3760,6 +3802,7 @@ func (lc *LineClient) handleOperation(ctx context.Context, op line.Operation) {
 		}
 		logEvt.Msg("Unhandled SSE operation")
 	}
+	return true
 }
 
 func addOpParamShape(evt *zerolog.Event, name, value string) *zerolog.Event {

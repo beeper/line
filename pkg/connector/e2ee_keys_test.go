@@ -39,7 +39,7 @@ func TestEnsurePeerKeyRecoversAndRetriesRefreshRequired(t *testing.T) {
 	}
 
 	var negotiateCalls int
-	negotiateE2EEPublicKeyWithClient = func(*line.Client, string) (*line.E2EEPublicKey, error) {
+	negotiateE2EEPublicKeyWithClient = func(context.Context, *line.Client, string) (*line.E2EEPublicKey, error) {
 		negotiateCalls++
 		if negotiateCalls == 1 {
 			return nil, errAuthRequired
@@ -92,7 +92,7 @@ func TestEnsurePeerKeyByIDRecoversAndRetriesRefreshRequired(t *testing.T) {
 	}
 
 	var getKeyCalls int
-	getE2EEPublicKeyWithClient = func(*line.Client, string, int, int) (*line.E2EEPublicKey, error) {
+	getE2EEPublicKeyWithClient = func(context.Context, *line.Client, string, int, int) (*line.E2EEPublicKey, error) {
 		getKeyCalls++
 		if getKeyCalls == 1 {
 			return nil, errAuthRequired
@@ -137,7 +137,7 @@ func TestEnsurePeerKeyCachesNoUsablePublicKeyWithoutRecovery(t *testing.T) {
 	})
 
 	var negotiateCalls int
-	negotiateE2EEPublicKeyWithClient = func(*line.Client, string) (*line.E2EEPublicKey, error) {
+	negotiateE2EEPublicKeyWithClient = func(context.Context, *line.Client, string) (*line.E2EEPublicKey, error) {
 		negotiateCalls++
 		return nil, line.ErrNoUsableE2EEPublicKey
 	}

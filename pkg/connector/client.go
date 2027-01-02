@@ -26,6 +26,7 @@ import (
 var (
 	errLineSessionInvalidated = errors.New("LINE session invalidated by another client")
 	errLineClientSuperseded   = errors.New("LINE client was superseded")
+	errLineE2EENotInitialized = errors.New("LINE encryption is not initialized")
 	errLineQRLoginRequired    = errors.New("LINE requires a new QR scan. Reconnect in Beeper to continue")
 	errLinePINNotVerified     = errors.New("PIN verification failed")
 )
@@ -87,7 +88,9 @@ type LineClient struct {
 	Mid          string
 	HTTPClient   *http.Client
 	legyHTTP     *http.Client
+	e2eeMu       sync.RWMutex
 	E2EE         *e2ee.Manager
+	e2eeClosed   bool
 	noE2EE       atomic.Bool
 	peerKeys     map[string]peerKeyInfo
 
@@ -121,6 +124,8 @@ type LineClient struct {
 	runMu                  sync.Mutex
 	activeRun              *lineClientRun
 	stopped                bool
+	stopCtx                context.Context
+	stopCancel             context.CancelFunc
 	superseded             atomic.Bool
 	forcedLogoutMu         sync.Mutex
 	forcedLogoutSent       bool
@@ -264,6 +269,83 @@ func (lc *LineClient) cancelActiveRun() {
 	}
 }
 
+func (lc *LineClient) stopContext() context.Context {
+	lc.runMu.Lock()
+	defer lc.runMu.Unlock()
+	if lc.stopCtx == nil {
+		lc.stopCtx, lc.stopCancel = context.WithCancel(context.Background())
+		if lc.stopped || lc.superseded.Load() {
+			lc.stopCancel()
+		}
+	}
+	return lc.stopCtx
+}
+
+func (lc *LineClient) withClientContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clientCtx, cancel := context.WithCancelCause(ctx)
+	if ctx.Err() != nil {
+		return clientCtx, func() { cancel(nil) }
+	}
+	stopCtx := lc.stopContext()
+	if stopCtx.Err() != nil {
+		cancel(errLineClientSuperseded)
+		return clientCtx, func() {}
+	}
+	stop := context.AfterFunc(stopCtx, func() {
+		cancel(errLineClientSuperseded)
+	})
+	return clientCtx, func() {
+		stop()
+		cancel(nil)
+	}
+}
+
+func (lc *LineClient) e2eeManager() *e2ee.Manager {
+	lc.e2eeMu.RLock()
+	mgr := lc.E2EE
+	lc.e2eeMu.RUnlock()
+	return mgr
+}
+
+func (lc *LineClient) initE2EE(meta *UserLoginMetadata) (*e2ee.Manager, error) {
+	lc.e2eeMu.Lock()
+	defer lc.e2eeMu.Unlock()
+	if lc.e2eeClosed || lc.superseded.Load() {
+		return nil, errLineClientSuperseded
+	}
+	if lc.E2EE != nil {
+		return lc.E2EE, nil
+	}
+	mgr, err := newE2EEManager()
+	if err != nil {
+		return nil, err
+	}
+	if meta != nil && len(meta.ExportedKeyMap) > 0 {
+		if err := mgr.LoadMyKeyFromExportedMap(meta.ExportedKeyMap); err != nil {
+			if lc.UserLogin != nil && lc.UserLogin.Bridge != nil {
+				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to load E2EE key from DB metadata")
+			}
+		} else if lc.UserLogin != nil && lc.UserLogin.Bridge != nil {
+			lc.UserLogin.Bridge.Log.Info().Int("exported_keys", len(meta.ExportedKeyMap)).Msg("Loaded E2EE key from DB metadata")
+		}
+	}
+	lc.E2EE = mgr
+	return mgr, nil
+}
+
+func (lc *LineClient) closeE2EE() {
+	lc.e2eeMu.Lock()
+	lc.e2eeClosed = true
+	mgr := lc.E2EE
+	lc.e2eeMu.Unlock()
+	if mgr != nil {
+		mgr.Close()
+	}
+}
+
 func (lc *LineClient) retire() {
 	lc.Disconnect()
 }
@@ -302,7 +384,7 @@ func (lc *LineClient) newAPIClient(token string) *line.Client {
 	return client
 }
 
-func (lc *LineClient) verifyNoE2EE(client *line.Client) error {
+func (lc *LineClient) verifyNoE2EE(ctx context.Context, client *line.Client) error {
 	lc.recoverMu.Lock()
 	if lc.superseded.Load() || lc.isSessionInvalidated() {
 		lc.recoverMu.Unlock()
@@ -310,7 +392,7 @@ func (lc *LineClient) verifyNoE2EE(client *line.Client) error {
 	}
 	mid := lc.midOrFallback()
 	lc.recoverMu.Unlock()
-	_, err := client.NegotiateE2EEPublicKey(mid)
+	_, err := client.NegotiateE2EEPublicKeyContext(ctx, mid)
 	if errors.Is(err, line.ErrE2EEPublicKeyDisabled) {
 		return nil
 	}
@@ -608,8 +690,21 @@ func (lc *LineClient) markMissingE2EEKey(ctx context.Context, err error) {
 	if isTerminalCryptoError(err) || !errors.Is(err, e2ee.ErrMissingOwnPrivateKey) || lc.UserLogin == nil {
 		return
 	}
+	lc.recoverMu.Lock()
+	defer lc.recoverMu.Unlock()
+	lc.markMissingE2EEKeyLocked(ctx, err)
+}
+
+func (lc *LineClient) markMissingE2EEKeyLocked(ctx context.Context, err error) {
+	if isTerminalCryptoError(err) || !errors.Is(err, e2ee.ErrMissingOwnPrivateKey) || lc.UserLogin == nil {
+		return
+	}
+	if lc.recoveryStopped || lc.superseded.Load() || lc.isSessionInvalidated() {
+		return
+	}
+	mgr := lc.e2eeManager()
 	var missingKey *e2ee.MissingOwnKeyError
-	if errors.As(err, &missingKey) && lc.E2EE != nil && lc.isRetiredOwnKey(missingKey.KeyID) {
+	if errors.As(err, &missingKey) && mgr != nil && lc.isRetiredOwnKey(missingKey.KeyID) {
 		return
 	}
 	lc.missingE2EEKeyMu.Lock()
@@ -630,7 +725,7 @@ func (lc *LineClient) markMissingE2EEKey(ctx context.Context, err error) {
 	}
 	lc.missingE2EEKeyMu.Unlock()
 	if needsSave {
-		if errSave := lc.UserLogin.Save(ctx); errSave != nil && lc.UserLogin.Bridge != nil {
+		if errSave := lc.UserLogin.Save(context.WithoutCancel(ctx)); errSave != nil && lc.UserLogin.Bridge != nil {
 			lc.UserLogin.Bridge.Log.Warn().Err(errSave).Msg("Failed to save LINE E2EE reconnect requirement")
 		}
 	}
@@ -638,8 +733,8 @@ func (lc *LineClient) markMissingE2EEKey(ctx context.Context, err error) {
 		evt := lc.UserLogin.Bridge.Log.Warn().Err(err).
 			Ints("own_key_ids", ownKeyIDs).
 			Str("login_key_id", loginKeyID)
-		if lc.E2EE != nil {
-			if ownKeyID, _, errKey := lc.E2EE.MyKeyIDs(); errKey == nil {
+		if mgr != nil {
+			if ownKeyID, _, errKey := mgr.MyKeyIDs(); errKey == nil {
 				evt = evt.Int("own_key_id", ownKeyID)
 			}
 		}
@@ -828,9 +923,7 @@ func (lc *LineClient) shouldWaitForToken(err error) bool {
 
 func (lc *LineClient) finishStartup(run *lineClientRun, workersStarted bool) {
 	if !workersStarted {
-		if lc.E2EE != nil {
-			lc.E2EE.Close()
-		}
+		lc.closeE2EE()
 		run.cancel()
 	}
 	lc.wg.Done()
@@ -872,8 +965,12 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 		return false
 	}
 
-	mgr, err := e2ee.NewManager()
+	meta, _ := lc.UserLogin.Metadata.(*UserLoginMetadata)
+	mgr, err := lc.initE2EE(meta)
 	if err != nil {
+		if errors.Is(err, errLineClientSuperseded) || ctx.Err() != nil || lc.superseded.Load() {
+			return false
+		}
 		lc.UserLogin.Bridge.Log.Err(err).Msg("Failed to init E2EE manager")
 		lc.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateUnknownError,
@@ -882,20 +979,23 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 		})
 		return false
 	} else {
-		if meta, ok := lc.UserLogin.Metadata.(*UserLoginMetadata); ok && len(meta.ExportedKeyMap) > 0 {
-			if err := mgr.LoadMyKeyFromExportedMap(meta.ExportedKeyMap); err != nil {
-				lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to load E2EE key from DB metadata")
-			} else {
-				lc.UserLogin.Bridge.Log.Info().Int("exported_keys", len(meta.ExportedKeyMap)).Msg("Loaded E2EE key from DB metadata")
+		if meta != nil && len(meta.ExportedKeyMap) > 0 {
+			if _, _, errKey := mgr.MyKeyIDs(); errKey != nil && !isTerminalCryptoError(errKey) {
+				if err := mgr.LoadMyKeyFromExportedMap(meta.ExportedKeyMap); err != nil {
+					lc.UserLogin.Bridge.Log.Warn().Err(err).Msg("Failed to load E2EE key from DB metadata")
+				} else {
+					lc.UserLogin.Bridge.Log.Info().Int("exported_keys", len(meta.ExportedKeyMap)).Msg("Loaded E2EE key from DB metadata")
+				}
 			}
 		}
-		lc.E2EE = mgr
 		if ctx.Err() != nil {
 			return false
 		}
 		var noE2EEErr error
 		if lc.noE2EE.Load() {
-			_, noE2EEErr = lc.callLine(ctx, lc.verifyNoE2EE)
+			_, noE2EEErr = lc.callLine(ctx, func(client *line.Client) error {
+				return lc.verifyNoE2EE(ctx, client)
+			})
 		}
 		lc.recoverMu.Lock()
 		_, _, keyErr := mgr.MyKeyIDs()
@@ -914,7 +1014,7 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 		}
 		if lc.noE2EE.Load() && noE2EEErr != nil {
 			if errors.Is(noE2EEErr, e2ee.ErrMissingOwnPrivateKey) {
-				lc.markMissingE2EEKey(ctx, noE2EEErr)
+				lc.markMissingE2EEKeyLocked(ctx, noE2EEErr)
 			} else {
 				lc.UserLogin.BridgeState.Send(status.BridgeState{
 					StateEvent: status.StateUnknownError,
@@ -926,7 +1026,7 @@ func (lc *LineClient) startSession(ctx context.Context) bool {
 			}
 		}
 		if keyErr != nil && !lc.noE2EE.Load() {
-			lc.markMissingE2EEKey(ctx, fmt.Errorf("%w: %w", e2ee.ErrMissingOwnPrivateKey, keyErr))
+			lc.markMissingE2EEKeyLocked(ctx, fmt.Errorf("%w: %w", e2ee.ErrMissingOwnPrivateKey, keyErr))
 		}
 		lc.recoverMu.Unlock()
 	}
@@ -1120,13 +1220,14 @@ func (lc *LineClient) tryLogin(ctx context.Context) error {
 	if err := lc.admitRecoveredLogin(ctx, res); err != nil {
 		return err
 	}
-	if keyErr != nil && lc.E2EE != nil {
-		if _, _, err := lc.E2EE.MyKeyIDs(); err != nil {
+	activeE2EE := lc.e2eeManager()
+	if keyErr != nil && activeE2EE != nil {
+		if _, _, err := activeE2EE.MyKeyIDs(); err != nil {
 			return fmt.Errorf("preserve active E2EE keys: %w", err)
 		}
 	}
-	if mgr != nil && lc.E2EE != nil {
-		if err := lc.E2EE.LoadMyKeyFromExportedMap(exported); err != nil {
+	if mgr != nil && activeE2EE != nil {
+		if err := activeE2EE.LoadMyKeyFromExportedMap(exported); err != nil {
 			return fmt.Errorf("load recovered E2EE keys: %w", err)
 		}
 		if err := lc.admitRecoveredLogin(ctx, res); err != nil {
@@ -1192,8 +1293,8 @@ func (lc *LineClient) refreshLoginE2EEKeys(res *line.LoginResult, meta *UserLogi
 		exported = mergeLoginKeyMaps(meta.ExportedKeyMap, exported)
 	}
 
-	if lc.E2EE != nil {
-		if err := lc.E2EE.LoadMyKeyFromExportedMap(exported); err != nil {
+	if activeE2EE := lc.e2eeManager(); activeE2EE != nil {
+		if err := activeE2EE.LoadMyKeyFromExportedMap(exported); err != nil {
 			return fmt.Errorf("load exported keys into active E2EE manager: %w", err)
 		}
 	}
@@ -1228,6 +1329,9 @@ func (lc *LineClient) Disconnect() {
 	lc.superseded.Store(true)
 	lc.runMu.Lock()
 	lc.stopped = true
+	if lc.stopCancel != nil {
+		lc.stopCancel()
+	}
 	run := lc.activeRun
 	if run != nil {
 		run.cancel()
@@ -1239,9 +1343,7 @@ func (lc *LineClient) Disconnect() {
 	// superseded flag was visible before a replacement installs new metadata.
 	lc.recoverMu.Lock()
 	lc.recoveryStopped = true
-	if lc.E2EE != nil {
-		lc.E2EE.Close()
-	}
+	lc.closeE2EE()
 	lc.recoverMu.Unlock()
 	if lc.HTTPClient != nil {
 		lc.HTTPClient.CloseIdleConnections()

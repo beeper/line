@@ -180,8 +180,12 @@ func (c *Client) GetEncryptedIdentityV3() (*EncryptedIdentityV3, error) {
 }
 
 func (c *Client) GetE2EEGroupSharedKey(chatMid string, groupKeyID int) (*E2EEGroupSharedKey, error) {
+	return c.GetE2EEGroupSharedKeyContext(c.requestContext(), chatMid, groupKeyID)
+}
+
+func (c *Client) GetE2EEGroupSharedKeyContext(ctx context.Context, chatMid string, groupKeyID int) (*E2EEGroupSharedKey, error) {
 	reply, err := c.callTalk(
-		c.requestContext(),
+		ctx,
 		"getE2EEGroupSharedKey",
 		thrift.Field{ID: 2, Type: thrift.TypeI32, Value: int32(1)},
 		thrift.Field{ID: 3, Type: thrift.TypeString, Value: chatMid},
@@ -198,8 +202,12 @@ func (c *Client) GetE2EEGroupSharedKey(chatMid string, groupKeyID int) (*E2EEGro
 }
 
 func (c *Client) GetLastE2EEGroupSharedKey(chatMid string) (*E2EEGroupSharedKey, error) {
+	return c.GetLastE2EEGroupSharedKeyContext(c.requestContext(), chatMid)
+}
+
+func (c *Client) GetLastE2EEGroupSharedKeyContext(ctx context.Context, chatMid string) (*E2EEGroupSharedKey, error) {
 	reply, err := c.callTalk(
-		c.requestContext(),
+		ctx,
 		"getLastE2EEGroupSharedKey",
 		thrift.Field{ID: 2, Type: thrift.TypeI32, Value: int32(1)},
 		thrift.Field{ID: 3, Type: thrift.TypeString, Value: chatMid},
@@ -232,8 +240,12 @@ func classifyGroupKeyError(method string, err error) error {
 }
 
 func (c *Client) NegotiateE2EEPublicKey(mid string) (*E2EEPublicKey, error) {
+	return c.NegotiateE2EEPublicKeyContext(c.requestContext(), mid)
+}
+
+func (c *Client) NegotiateE2EEPublicKeyContext(ctx context.Context, mid string) (*E2EEPublicKey, error) {
 	reply, err := c.callTalk(
-		c.requestContext(),
+		ctx,
 		"negotiateE2EEPublicKey",
 		thrift.Field{ID: 2, Type: thrift.TypeString, Value: mid},
 	)
@@ -257,8 +269,12 @@ func (c *Client) NegotiateE2EEPublicKey(mid string) (*E2EEPublicKey, error) {
 }
 
 func (c *Client) GetE2EEPublicKey(mid string, keyVersion, keyID int) (*E2EEPublicKey, error) {
+	return c.GetE2EEPublicKeyContext(c.requestContext(), mid, keyVersion, keyID)
+}
+
+func (c *Client) GetE2EEPublicKeyContext(ctx context.Context, mid string, keyVersion, keyID int) (*E2EEPublicKey, error) {
 	reply, err := c.callTalk(
-		c.requestContext(),
+		ctx,
 		"getE2EEPublicKey",
 		thrift.Field{ID: 2, Type: thrift.TypeString, Value: mid},
 		thrift.Field{ID: 3, Type: thrift.TypeI32, Value: int32(keyVersion)},
@@ -761,8 +777,12 @@ func (c *Client) GetMessageBoxesByIDsContext(ctx context.Context, chatMids []str
 }
 
 func (c *Client) GetRecentMessagesV2(chatMid string, limit int) ([]*Message, error) {
+	return c.GetRecentMessagesV2Context(c.requestContext(), chatMid, limit)
+}
+
+func (c *Client) GetRecentMessagesV2Context(ctx context.Context, chatMid string, limit int) ([]*Message, error) {
 	reply, err := c.callTalk(
-		c.requestContext(),
+		ctx,
 		"getRecentMessagesV2",
 		thrift.Field{ID: 2, Type: thrift.TypeString, Value: chatMid},
 		thrift.Field{ID: 3, Type: thrift.TypeI32, Value: int32(limit)},

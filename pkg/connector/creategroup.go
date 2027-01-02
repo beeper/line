@@ -65,7 +65,7 @@ func (lc *LineClient) CreateGroup(ctx context.Context, params *bridgev2.GroupCre
 
 	// Registration is best-effort: an incomplete E2EE member list leaves the
 	// chat on its plaintext fallback without aborting group creation.
-	if lc.E2EE != nil && len(participantMids) > 0 {
+	if lc.e2eeManager() != nil && len(participantMids) > 0 {
 		if err := lc.registerGroupKey(ctx, chat.ChatMid); err != nil {
 			lc.UserLogin.Bridge.Log.Warn().Err(err).
 				Str("chat_mid", chat.ChatMid).
@@ -209,10 +209,11 @@ func wrapRegistrationGroupKey(ctx context.Context, crypto groupKeyCrypto, pubKey
 }
 
 func (lc *LineClient) registerGroupKey(ctx context.Context, chatMid string) error {
-	if lc.E2EE == nil {
+	mgr := lc.e2eeManager()
+	if mgr == nil {
 		return fmt.Errorf("%w: E2EE manager not initialized", line.ErrNoUsableE2EEGroupKey)
 	}
-	return lc.registerGroupKeyWithCrypto(ctx, chatMid, lc.E2EE)
+	return lc.registerGroupKeyWithCrypto(ctx, chatMid, mgr)
 }
 
 func (lc *LineClient) registerGroupKeyWithCrypto(ctx context.Context, chatMid string, crypto groupKeyCrypto) error {

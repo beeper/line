@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"sort"
@@ -128,11 +129,16 @@ func (lc *LineClient) getChatInfoForIncomingMessage(ctx context.Context, portal 
 	return info, nil
 }
 
-func (lc *LineClient) queueIncomingMessage(msg *line.Message, opType int) bool {
-	return lc.queueIncomingMessageWithCallTarget(msg, opType, "")
+func (lc *LineClient) queueIncomingMessage(ctx context.Context, msg *line.Message, opType int) (bool, error) {
+	return lc.queueIncomingMessageWithCallTarget(ctx, msg, opType, "")
 }
 
-func (lc *LineClient) queueIncomingMessageWithCallTarget(msg *line.Message, opType int, forcedCallTarget networkid.MessageID) bool {
+func (lc *LineClient) queueIncomingMessageWithCallTarget(ctx context.Context, msg *line.Message, opType int, forcedCallTarget networkid.MessageID) (bool, error) {
+	if forcedCallTarget == "" {
+		if abortErr := lc.decryptAbortError(ctx, nil); abortErr != nil {
+			return false, abortErr
+		}
+	}
 	// Only process known content types; skip system messages (group created, member invited, etc.)
 	if !isBridgeableContentType(msg) {
 		evt := lc.UserLogin.Bridge.Log.Debug().
@@ -145,12 +151,12 @@ func (lc *LineClient) queueIncomingMessageWithCallTarget(msg *line.Message, opTy
 			evt = line.AddSafeUpperEnumField(evt, "gc_evt_type", msg.ContentMetadata["GC_EVT_TYPE"], false, 12)
 		}
 		evt.Msg("Skipping unsupported content type")
-		return false
+		return false, nil
 	}
 
 	portalIDStr := portalMIDForMessage(msg, opType)
 	if lc.shouldSkipDeletedChat(portalIDStr, msg.ID) {
-		return false
+		return false, nil
 	}
 	portalKey := networkid.PortalKey{ID: makePortalID(portalIDStr), Receiver: lc.UserLogin.ID}
 	ts := lc.parseMessageTimestamp(msg)
@@ -158,7 +164,15 @@ func (lc *LineClient) queueIncomingMessageWithCallTarget(msg *line.Message, opTy
 	lc.ensureGroupMessageSenderKnown(portalIDStr, msg.From, ts)
 
 	senderID := makeUserID(msg.From)
-	bodyText, unwrappedText, decryptionFailed := lc.decryptMessageBody(msg, portalIDStr, opType)
+	bodyText, unwrappedText, decryptionFailed, err := lc.decryptMessageBody(ctx, msg, portalIDStr, opType)
+	if err != nil {
+		return false, err
+	}
+	if forcedCallTarget == "" {
+		if abortErr := lc.decryptAbortError(ctx, nil); abortErr != nil {
+			return false, abortErr
+		}
+	}
 
 	messageEvent := &simplevent.Message[line.Message]{
 		EventMeta: simplevent.EventMeta{
@@ -198,7 +212,7 @@ func (lc *LineClient) queueIncomingMessageWithCallTarget(msg *line.Message, opTy
 	}
 
 	result := lc.UserLogin.Bridge.QueueRemoteEvent(lc.UserLogin, remoteEvent)
-	return result.Success && !result.Ignored
+	return result.Success && !result.Ignored, nil
 }
 
 // isBridgeableContentType reports whether an inbound LINE message should be
@@ -287,20 +301,48 @@ func (lc *LineClient) parseMessageTimestamp(msg *line.Message) time.Time {
 	return time.UnixMilli(tsInt)
 }
 
+func (lc *LineClient) decryptAbortError(ctx context.Context, err error) error {
+	if lc.superseded.Load() {
+		return errLineClientSuperseded
+	}
+	if lc.isSessionInvalidated() {
+		return errLineSessionInvalidated
+	}
+	if ctx != nil && ctx.Err() != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		return ctx.Err()
+	}
+	if errors.Is(err, errLineClientSuperseded) || errors.Is(err, errLineSessionInvalidated) || errors.Is(err, errLineE2EENotInitialized) || isTerminalCryptoError(err) {
+		return err
+	}
+	return nil
+}
+
 // decryptMessageBody runs E2EE decryption (when needed) for an inbound message
 // and returns the plaintext body plus the JSON-unwrapped text. Shared by the
 // live message path (queueIncomingMessage) and the backfill path (FetchMessages).
-func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, opType int) (bodyText, unwrappedText string, decryptionFailed bool) {
+func (lc *LineClient) decryptMessageBody(ctx context.Context, msg *line.Message, portalIDStr string, opType int) (bodyText, unwrappedText string, decryptionFailed bool, err error) {
 	// Handle Content
 	bodyText = msg.Text
 	attemptedDecrypt := false
 	if len(msg.Chunks) > 0 && (bodyText == "" || isLineDecryptFallbackText(bodyText)) {
+		if abortErr := lc.decryptAbortError(ctx, nil); abortErr != nil {
+			return "", "", true, abortErr
+		}
 		attemptedDecrypt = true
 		bodyText = ""
 		decryptionFailed = true
-		if lc.E2EE != nil {
-			// Ensure peer keys are available before attempting decryption
-			lc.ensurePeerKeyForMessage(context.Background(), msg)
+		mgr := lc.e2eeManager()
+		if mgr == nil {
+			if !lc.noE2EE.Load() {
+				return "", "", true, errLineE2EENotInitialized
+			}
+		} else {
+			if errPeer := lc.ensurePeerKeyForMessage(ctx, msg); errPeer != nil {
+				return "", "", true, errPeer
+			}
 
 			// If we receive an encrypted group message, clear its noE2EE cache
 			// so future sends will attempt E2EE again.
@@ -313,30 +355,42 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 				// Group Decryption
 				if len(msg.Chunks) >= 5 {
 					if gkID, err := e2ee.DecodeKeyID(msg.Chunks[len(msg.Chunks)-1]); err == nil && gkID != 0 {
-						if errFetch := lc.ensureGroupKey(context.Background(), portalIDStr, gkID); errFetch != nil {
+						if errFetch := lc.ensureGroupKey(ctx, portalIDStr, gkID); errFetch != nil {
+							if abortErr := lc.decryptAbortError(ctx, errFetch); abortErr != nil {
+								return "", "", true, abortErr
+							}
 							groupDecryptLogContext(lc.UserLogin.Bridge.Log.Debug().Err(errFetch), msg, portalIDStr, opType).
 								Msg("Prefetch group key before decrypt failed")
 						}
 					}
 				}
 
-				pt, keyID, err := lc.E2EE.DecryptGroupMessage(msg, portalIDStr, lc.isOwnMid(msg.From))
+				pt, keyID, err := mgr.DecryptGroupMessage(msg, portalIDStr, lc.isOwnMid(msg.From))
 				if err == nil {
 					bodyText = pt
 					decryptionFailed = false
 				} else {
+					if abortErr := lc.decryptAbortError(ctx, err); abortErr != nil {
+						return "", "", true, abortErr
+					}
 					groupDecryptLogContext(lc.UserLogin.Bridge.Log.Debug().Err(err), msg, portalIDStr, opType).
 						Msg("DecryptGroupMessage failed")
-					if !isTerminalCryptoError(err) && keyID != 0 {
-						if errFetch := lc.ensureGroupKey(context.Background(), portalIDStr, keyID); errFetch != nil {
+					if keyID != 0 {
+						if errFetch := lc.ensureGroupKey(ctx, portalIDStr, keyID); errFetch != nil {
+							if abortErr := lc.decryptAbortError(ctx, errFetch); abortErr != nil {
+								return "", "", true, abortErr
+							}
 							groupDecryptLogContext(lc.UserLogin.Bridge.Log.Warn().Err(errFetch), msg, portalIDStr, opType).
 								Msg("Failed to fetch/unwrap group key")
-							lc.markMissingE2EEKey(context.Background(), errFetch)
-						} else if ptRetry, _, errRetry := lc.E2EE.DecryptGroupMessage(msg, portalIDStr, lc.isOwnMid(msg.From)); errRetry == nil {
+							lc.markMissingE2EEKey(ctx, errFetch)
+						} else if ptRetry, _, errRetry := mgr.DecryptGroupMessage(msg, portalIDStr, lc.isOwnMid(msg.From)); errRetry == nil {
 							bodyText = ptRetry
 							decryptionFailed = false
 						} else {
-							hist := lc.E2EE.GroupDecryptHistory(msg, portalIDStr)
+							if abortErr := lc.decryptAbortError(ctx, errRetry); abortErr != nil {
+								return "", "", true, abortErr
+							}
+							hist := mgr.GroupDecryptHistory(msg, portalIDStr)
 							groupDecryptLogContext(lc.UserLogin.Bridge.Log.Warn().Err(errRetry), msg, portalIDStr, opType).
 								Bool("sender_key_decrypted_before", hist.SenderDecrypted).
 								Bool("sender_key_decrypted_with_group_key", hist.SenderDecryptedWithGroupKey).
@@ -348,22 +402,22 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 				}
 			} else {
 				// 1-1 Decryption
-				if pt, err := lc.E2EE.DecryptMessageV2(msg, msg.From == lc.Mid || msg.From == string(lc.UserLogin.ID)); err == nil {
+				if pt, err := mgr.DecryptMessageV2(msg, msg.From == lc.Mid || msg.From == string(lc.UserLogin.ID)); err == nil {
 					bodyText = pt
 					decryptionFailed = false
 				} else {
+					if abortErr := lc.decryptAbortError(ctx, err); abortErr != nil {
+						return "", "", true, abortErr
+					}
 					directDecryptLogContext(lc.UserLogin.Bridge.Log.Debug().Err(err), msg, portalIDStr, opType).
 						Msg("DecryptMessageV2 failed on first attempt")
-					if isTerminalCryptoError(err) {
-						directDecryptLogContext(lc.UserLogin.Bridge.Log.Warn().Err(err), msg, portalIDStr, opType).
-							Msg("Crypto owner unavailable; skipping key refresh")
-					} else if _, _, errKey := lc.E2EE.MyKeyIDs(); errKey != nil {
-						if isTerminalCryptoError(errKey) {
-							return "", "", true
+					if _, _, errKey := mgr.MyKeyIDs(); errKey != nil {
+						if abortErr := lc.decryptAbortError(ctx, errKey); abortErr != nil {
+							return "", "", true, abortErr
 						}
 						directDecryptLogContext(lc.UserLogin.Bridge.Log.Error().Err(errKey), msg, portalIDStr, opType).
 							Msg("E2EE own key not loaded; cannot decrypt any messages. Re-login required")
-						lc.markMissingE2EEKey(context.Background(), fmt.Errorf("%w: %w", e2ee.ErrMissingOwnPrivateKey, errKey))
+						lc.markMissingE2EEKey(ctx, fmt.Errorf("%w: %w", e2ee.ErrMissingOwnPrivateKey, errKey))
 					} else {
 						peerMid := msg.From
 						peerKeyID := 0
@@ -384,9 +438,12 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 								peerKeyID = receiverKeyID
 							}
 							if peerKeyID != 0 {
-								if _, _, errPeer := lc.ensurePeerKeyByID(context.Background(), peerMid, peerKeyID); errPeer == nil {
+								if _, _, errPeer := lc.ensurePeerKeyByID(ctx, peerMid, peerKeyID); errPeer == nil {
 									fetched = true
 								} else {
+									if abortErr := lc.decryptAbortError(ctx, errPeer); abortErr != nil {
+										return "", "", true, abortErr
+									}
 									directDecryptLogContext(lc.UserLogin.Bridge.Log.Debug().Err(errPeer), msg, portalIDStr, opType).
 										Str("peer", peerMid).
 										Int("key_id", peerKeyID).
@@ -395,19 +452,25 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 							}
 						}
 						if !fetched {
-							if _, _, errPeer := lc.ensurePeerKey(context.Background(), peerMid); errPeer != nil {
+							if _, _, errPeer := lc.ensurePeerKey(ctx, peerMid); errPeer != nil {
+								if abortErr := lc.decryptAbortError(ctx, errPeer); abortErr != nil {
+									return "", "", true, abortErr
+								}
 								directDecryptLogContext(lc.UserLogin.Bridge.Log.Warn().Err(errPeer), msg, portalIDStr, opType).
 									Str("peer", peerMid).
 									Msg("Failed to force-fetch peer key for retry")
 							}
 						}
-						if ptRetry, errRetry := lc.E2EE.DecryptMessageV2(msg, messageFromMe); errRetry == nil {
+						if ptRetry, errRetry := mgr.DecryptMessageV2(msg, messageFromMe); errRetry == nil {
 							bodyText = ptRetry
 							decryptionFailed = false
 						} else {
+							if abortErr := lc.decryptAbortError(ctx, errRetry); abortErr != nil {
+								return "", "", true, abortErr
+							}
 							directDecryptLogContext(lc.UserLogin.Bridge.Log.Warn().Err(errRetry), msg, portalIDStr, opType).
 								Msg("DecryptMessageV2 failed on retry")
-							lc.markMissingE2EEKey(context.Background(), errRetry)
+							lc.markMissingE2EEKey(ctx, errRetry)
 						}
 					}
 				}
@@ -432,7 +495,7 @@ func (lc *LineClient) decryptMessageBody(msg *line.Message, portalIDStr string, 
 				Msg("Failed to unmarshal decrypted LINE message JSON")
 		}
 	}
-	return bodyText, unwrappedText, decryptionFailed
+	return bodyText, unwrappedText, decryptionFailed, nil
 }
 
 func isLineDecryptFallbackText(text string) bool {

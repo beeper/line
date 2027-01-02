@@ -111,7 +111,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				return nil, err
 			}
 			if noE2EE && sticker == nil {
-				if verifyErr := lc.verifyNoE2EE(client); verifyErr != nil {
+				if verifyErr := lc.verifyNoE2EE(ctx, client); verifyErr != nil {
 					if line.IsAuthError(verifyErr) {
 						return nil, verifyErr
 					}
@@ -119,7 +119,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 					if errors.Is(verifyErr, e2ee.ErrMissingOwnPrivateKey) {
 						lc.recoverMu.Lock()
 						if ctx.Err() == nil && !lc.superseded.Load() && !lc.isSessionInvalidated() && lc.noE2EE.Load() {
-							lc.markMissingE2EEKey(ctx, verifyErr)
+							lc.markMissingE2EEKeyLocked(ctx, verifyErr)
 						}
 						lc.recoverMu.Unlock()
 						message = "LINE Letter Sealing settings changed. Reconnect LINE in Beeper before sending"
@@ -159,15 +159,16 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		}
 	}
 
+	e2eeMgr := lc.e2eeManager()
 	// Determine whether we need to send as plain text (peer/group has Letter Sealing off).
 	plainText := false
 	if sticker != nil {
 		// LINE sends native stickers as metadata without an encrypted payload.
 		plainText = true
-	} else if lc.E2EE == nil {
-		return nil, wrapConvertError(errors.New("LINE encryption is not initialized"))
+	} else if e2eeMgr == nil {
+		return nil, wrapConvertError(errLineE2EENotInitialized)
 	} else if noE2EE {
-		if _, _, err := lc.E2EE.MyKeyIDs(); isTerminalCryptoError(err) {
+		if _, _, err := e2eeMgr.MyKeyIDs(); isTerminalCryptoError(err) {
 			return nil, wrapConvertError(err)
 		}
 		plainText = true
@@ -769,13 +770,13 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 	// Encryption phase — skip entirely for plain text
 	if !plainText {
 		if isGroup {
-			chunks, err = lc.E2EE.EncryptGroupMessageRaw(portalMid, fromMid, contentType, payload)
+			chunks, err = e2eeMgr.EncryptGroupMessageRaw(portalMid, fromMid, contentType, payload)
 			if err != nil {
 				if isTerminalCryptoError(err) {
 					return nil, err
 				}
 				if errFetch := lc.fetchAndUnwrapGroupKey(ctx, portalMid, 0); errFetch == nil {
-					chunks, err = lc.E2EE.EncryptGroupMessageRaw(portalMid, fromMid, contentType, payload)
+					chunks, err = e2eeMgr.EncryptGroupMessageRaw(portalMid, fromMid, contentType, payload)
 				} else if isTerminalCryptoError(errFetch) {
 					return nil, errFetch
 				} else if errFetch = lineGroupE2EEFetchFailureError(errFetch); errFetch != nil {
@@ -796,7 +797,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			}
 		} else {
 			// 1-1 Encryption (peer key already fetched above)
-			myRaw, myKeyID, errKey := lc.E2EE.MyKeyIDs()
+			myRaw, myKeyID, errKey := e2eeMgr.MyKeyIDs()
 			if errKey != nil {
 				return nil, wrapConvertError(fmt.Errorf("missing own E2EE key: %w", errKey))
 			}
@@ -806,7 +807,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			}
 			sentPeerKey = peerRaw
 
-			chunks, err = lc.E2EE.EncryptMessageV2Raw(portalMid, fromMid, myKeyID, peerPub, myRaw, peerRaw, contentType, payload)
+			chunks, err = e2eeMgr.EncryptMessageV2Raw(portalMid, fromMid, myKeyID, peerPub, myRaw, peerRaw, contentType, payload)
 		}
 
 		if err != nil {
@@ -873,14 +874,14 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			delete(lc.peerKeys, portalMid)
 		}
 		lc.cacheMu.Unlock()
-		myRaw, myKeyID, errKey := lc.E2EE.MyKeyIDs()
+		myRaw, myKeyID, errKey := e2eeMgr.MyKeyIDs()
 		peerRaw, peerPub, errPeer := lc.ensurePeerKey(ctx, portalMid)
 		if errKey == nil && errPeer == nil && peerRaw != sentPeerKey {
 			lc.UserLogin.Bridge.Log.Info().Err(err).
 				Str("chat_mid", portalMid).
 				Int("peer_key_id", peerRaw).
 				Msg("LINE rejected the receiver key, retrying with the renegotiated key")
-			if retryChunks, errEnc := lc.E2EE.EncryptMessageV2Raw(portalMid, fromMid, myKeyID, peerPub, myRaw, peerRaw, contentType, payload); errEnc == nil {
+			if retryChunks, errEnc := e2eeMgr.EncryptMessageV2Raw(portalMid, fromMid, myKeyID, peerPub, myRaw, peerRaw, contentType, payload); errEnc == nil {
 				lineMsg.Chunks = retryChunks
 				contentMetadata["e2eeVersion"] = strconv.Itoa(e2ee.ChunksVersion(retryChunks))
 				sentMsg, err = sendLineMessage(lc.nextReqSeq(), lineMsg)
@@ -944,18 +945,18 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 			})
 
 			if isGroup {
-				chunks, err = lc.E2EE.EncryptGroupMessageRaw(portalMid, fromMid, contentType, zipPayload)
-				if err != nil && !errors.Is(err, ltsm.ErrAbort) {
+				chunks, err = e2eeMgr.EncryptGroupMessageRaw(portalMid, fromMid, contentType, zipPayload)
+				if err != nil && !isTerminalCryptoError(err) {
 					if errFetch := lc.fetchAndUnwrapGroupKey(ctx, portalMid, 0); errFetch == nil {
-						chunks, err = lc.E2EE.EncryptGroupMessageRaw(portalMid, fromMid, contentType, zipPayload)
-					} else if errors.Is(errFetch, ltsm.ErrAbort) {
+						chunks, err = e2eeMgr.EncryptGroupMessageRaw(portalMid, fromMid, contentType, zipPayload)
+					} else if isTerminalCryptoError(errFetch) {
 						return nil, errFetch
 					} else if errFetch = lineGroupE2EEFetchFailureError(errFetch); errFetch != nil {
 						return nil, errFetch
 					}
 				}
 			} else {
-				myRaw, myKeyID, errKey := lc.E2EE.MyKeyIDs()
+				myRaw, myKeyID, errKey := e2eeMgr.MyKeyIDs()
 				if errKey != nil {
 					return nil, wrapConvertError(fmt.Errorf("missing own E2EE key for zip retry: %w", errKey))
 				}
@@ -963,7 +964,7 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 				if errPeer != nil {
 					return nil, wrapSendError(fmt.Errorf("failed to get peer key for zip retry: %w", errPeer))
 				}
-				chunks, err = lc.E2EE.EncryptMessageV2Raw(portalMid, fromMid, myKeyID, peerPub, myRaw, peerRaw, contentType, zipPayload)
+				chunks, err = e2eeMgr.EncryptMessageV2Raw(portalMid, fromMid, myKeyID, peerPub, myRaw, peerRaw, contentType, zipPayload)
 			}
 			if err != nil {
 				return nil, wrapConvertError(fmt.Errorf("failed to encrypt zipped file message: %w", err))
@@ -986,9 +987,9 @@ func (lc *LineClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Mat
 		if regErr := lc.autoRegisterGroupKey(ctx, portalMid); regErr == nil {
 			lc.UserLogin.Bridge.Log.Info().Str("chat_mid", portalMid).
 				Msg("autoRegisterGroupKey succeeded, retrying send")
-			if !plainText && lc.E2EE != nil {
+			if !plainText && e2eeMgr != nil {
 				if fetchErr := lc.fetchAndUnwrapGroupKey(ctx, portalMid, 0); fetchErr == nil {
-					chunks, err = lc.E2EE.EncryptGroupMessageRaw(portalMid, fromMid, contentType, payload)
+					chunks, err = e2eeMgr.EncryptGroupMessageRaw(portalMid, fromMid, contentType, payload)
 					if err == nil {
 						lineMsg.Chunks = chunks
 						contentMetadata["e2eeVersion"] = strconv.Itoa(e2ee.ChunksVersion(chunks))

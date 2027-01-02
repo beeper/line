@@ -461,6 +461,9 @@ func (lc *LineConnector) LoadUserLogin(ctx context.Context, login *bridgev2.User
 	if err := client.loadChatDeletions(ctx); err != nil {
 		return fmt.Errorf("failed to load chat deletions: %w", err)
 	}
+	if _, err := client.initE2EE(meta); err != nil {
+		return fmt.Errorf("failed to init E2EE manager: %w", err)
+	}
 	login.Client = client
 	return nil
 }
@@ -1128,7 +1131,7 @@ func (ll *LineEmailLogin) finishLogin(ctx context.Context, res *line.LoginResult
 		defer loginManager.Close()
 	}
 	if sameAccount && shouldPreserveExistingE2EEKeys(exportedKeys, ll.ExistingMetadata) {
-		if currentKeyID, stale := ll.storedE2EEKeysOutdated(client, mid); stale {
+		if currentKeyID, stale := ll.storedE2EEKeysOutdated(ctx, client, mid); stale {
 			return ll.restartLoginForNewE2EEKey(parentCtx, currentKeyID)
 		}
 		copyLoginE2EEKeyMetadata(meta, ll.ExistingMetadata)
@@ -1180,6 +1183,9 @@ func (ll *LineEmailLogin) finishLogin(ctx context.Context, res *line.LoginResult
 				legyHTTP:     ll.legyHTTP(),
 			}
 			newClient.noE2EE.Store(meta.NoE2EE)
+			if _, err := newClient.initE2EE(meta); err != nil {
+				return fmt.Errorf("failed to init E2EE manager: %w", err)
+			}
 			login.Client = newClient
 			return nil
 		},
@@ -1315,8 +1321,8 @@ func copyLoginE2EEKeyMetadata(dst, src *UserLoginMetadata) {
 	}
 }
 
-func (ll *LineEmailLogin) storedE2EEKeysOutdated(client *line.Client, mid string) (int, bool) {
-	pub, err := negotiateE2EEPublicKeyWithClient(client, mid)
+func (ll *LineEmailLogin) storedE2EEKeysOutdated(ctx context.Context, client *line.Client, mid string) (int, bool) {
+	pub, err := negotiateE2EEPublicKeyWithClient(ctx, client, mid)
 	if err != nil {
 		ll.User.Bridge.Log.Warn().Err(err).Msg("Login: failed to check current E2EE key, keeping existing keys")
 		return 0, false
