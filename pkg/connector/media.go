@@ -560,15 +560,16 @@ func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([
 	}
 	ctx, cancel := context.WithTimeout(ctx, maxLineVideoConvertTime)
 	defer cancel()
-	probed, hasVideo, playable, probedMS, probedW, probedH, rotated, formatName := probeLineVideo(ctx, data)
-	if probed && !hasVideo {
+	probe := probeLineVideo(ctx, data)
+	if probe.probed && !probe.hasVideo {
 		return nil, 0, 0, 0, fmt.Errorf("%w: no video stream", errSendVideoAsFile)
 	}
-	if probedMS > 0 {
-		durationMS = probedMS
+	if probe.durationMS > 0 {
+		durationMS = probe.durationMS
 	}
-	if probedW > 0 && probedH > 0 {
-		if !rotated && width > 0 && height > 0 && (width > height) != (probedW > probedH) && probedW != probedH {
+	if probe.width > 0 && probe.height > 0 {
+		probedW, probedH := probe.width, probe.height
+		if !probe.rotated && width > 0 && height > 0 && (width > height) != (probedW > probedH) && probedW != probedH {
 			probedW, probedH = probedH, probedW
 		}
 		width, height = probedW, probedH
@@ -577,7 +578,7 @@ func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([
 		return nil, 0, 0, 0, fmt.Errorf("%w: duration exceeds %s", errSendVideoAsFile, maxLineVideoDuration)
 	}
 	// Without ffprobe an MP4 keeps the old passthrough instead of every video becoming a file.
-	if playable || (!probed && len(data) >= 12 && string(data[4:8]) == "ftyp") {
+	if probe.playable || (!probe.probed && len(data) >= 12 && string(data[4:8]) == "ftyp") {
 		return data, durationMS, width, height, nil
 	}
 	mimeType := http.DetectContentType(data)
@@ -585,30 +586,31 @@ func prepareLineVideo(ctx context.Context, data []byte, info *event.FileInfo) ([
 		return nil, 0, 0, 0, fmt.Errorf("%w: not converting %d byte %s", errSendVideoAsFile, len(data), mimeType)
 	}
 	// ffprobe's detected format covers containers that content sniffing can't identify (mov, 3gp, mpegts, flv).
-	demuxer, _, _ := strings.Cut(formatName, ",")
+	demuxer, _, _ := strings.Cut(probe.formatName, ",")
 	if demuxer == "" {
 		demuxer = ffmpeg.DemuxerFromMime(mimeType)
 	}
 	if demuxer == "" {
 		return nil, 0, 0, 0, fmt.Errorf("%w: no demuxer for %s", errSendVideoAsFile, mimeType)
 	}
-	converted, err := ffmpeg.ConvertBytes(ctx, data, ".mp4", []string{"-threads", "2", "-f", demuxer}, []string{
+	outputArgs := slices.Concat(probe.mapArgs, []string{
 		"-pix_fmt", "yuv420p", "-c:v", "h264", "-preset", "veryfast", "-b:v", "2M", "-c:a", "aac", "-threads", "2",
 		"-movflags", "+faststart", "-filter:v",
 		"scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease,crop='floor(in_w/2)*2:floor(in_h/2)*2'",
-	}, "") // An empty mime keeps the input path from colliding with the .mp4 output, -f is passed explicitly instead.
+	})
+	converted, err := ffmpeg.ConvertBytes(ctx, data, ".mp4", []string{"-threads", "2", "-f", demuxer}, outputArgs, "") // An empty mime keeps the input path from colliding with the .mp4 output, -f is passed explicitly instead.
 	if err != nil {
 		return nil, 0, 0, 0, fmt.Errorf("%w: converting %s to mp4: %w", errSendVideoAsFile, mimeType, err)
 	}
-	_, _, _, convMS, convW, convH, _, _ := probeLineVideo(ctx, converted)
-	if durationMS <= 0 && convMS > 0 {
-		durationMS = convMS
+	convProbe := probeLineVideo(ctx, converted)
+	if durationMS <= 0 && convProbe.durationMS > 0 {
+		durationMS = convProbe.durationMS
 		if int64(durationMS) > maxLineVideoDuration.Milliseconds() {
 			return nil, 0, 0, 0, fmt.Errorf("%w: duration exceeds %s", errSendVideoAsFile, maxLineVideoDuration)
 		}
 	}
-	if convW > 0 && convH > 0 {
-		width, height = convW, convH
+	if convProbe.width > 0 && convProbe.height > 0 {
+		width, height = convProbe.width, convProbe.height
 	}
 	return converted, durationMS, width, height, nil
 }
@@ -640,61 +642,93 @@ func probeStreamDisplayRotation(ctx context.Context, path string, streamIndex in
 	return 0, false
 }
 
-// probeLineVideo reports whether ffprobe read the file, whether it has a video stream, whether LINE can play it as is, its duration in milliseconds, its display dimensions, whether stream rotation metadata was applied, and the ffprobe format name.
-func probeLineVideo(ctx context.Context, data []byte) (bool, bool, bool, int, int, int, bool, string) {
+type lineVideoProbe struct {
+	probed     bool
+	hasVideo   bool
+	playable   bool
+	durationMS int
+	width      int
+	height     int
+	rotated    bool
+	formatName string
+	mapArgs    []string
+}
+
+func probeLineVideo(ctx context.Context, data []byte) lineVideoProbe {
 	if !ffmpeg.ProbeSupported() {
-		return false, false, false, 0, 0, 0, false, ""
+		return lineVideoProbe{}
 	}
 	dir, cleanup, err := ffmpeg.CreateTempDirFunc(ctx, "line-video-probe")
 	if err != nil {
-		return false, false, false, 0, 0, 0, false, ""
+		return lineVideoProbe{}
 	}
 	defer cleanup()
 	inputPath := filepath.Join(dir, "input")
 	if err = os.WriteFile(inputPath, data, 0o640); err != nil {
-		return false, false, false, 0, 0, 0, false, ""
+		return lineVideoProbe{}
 	}
 	probe, err := ffmpeg.Probe(ctx, inputPath)
 	if err != nil || probe.Format == nil {
-		return false, false, false, 0, 0, 0, false, ""
+		return lineVideoProbe{}
 	}
-	var durationMS, width, height int
-	var rotated bool
+	res := lineVideoProbe{
+		probed:     true,
+		playable:   strings.Contains(","+probe.Format.FormatName+",", ",mov,"),
+		formatName: probe.Format.FormatName,
+	}
 	if seconds := probe.Format.Duration; seconds > maxLineVideoDuration.Seconds() {
-		durationMS = int(maxLineVideoDuration.Milliseconds()) + 1000
+		res.durationMS = int(maxLineVideoDuration.Milliseconds()) + 1000
 	} else if seconds > 0 {
-		durationMS = int(seconds * 1000)
+		res.durationMS = int(seconds * 1000)
 	}
-	playable := strings.Contains(","+probe.Format.FormatName+",", ",mov,")
-	hasVideo := false
+	var videoStream, bestAudio *ffmpeg.Stream
+	var hasUndecodableAudio bool
 	for _, stream := range probe.Streams {
 		if stream.Disposition.AttachedPic != 0 {
 			continue
 		}
 		switch stream.CodecType {
 		case "video":
-			hasVideo = true
-			playable = playable && stream.CodecName == "h264" && (stream.PixFmt == "yuv420p" || stream.PixFmt == "yuvj420p")
-			if width == 0 && height == 0 && stream.Width > 0 && stream.Height > 0 {
+			res.hasVideo = true
+			res.playable = res.playable && stream.CodecName == "h264" && (stream.PixFmt == "yuv420p" || stream.PixFmt == "yuvj420p")
+			if stream.CodecName != "" && stream.PixFmt != "" && (videoStream == nil ||
+				(videoStream.Disposition.Default == 0 && stream.Disposition.Default != 0) ||
+				(videoStream.Disposition.Default == stream.Disposition.Default && stream.Width*stream.Height > videoStream.Width*videoStream.Height)) {
+				videoStream = stream
+			}
+			if res.width == 0 && res.height == 0 && stream.Width > 0 && stream.Height > 0 {
 				w, h := stream.Width, stream.Height
 				if raw := strings.TrimSpace(stream.Tags["rotate"]); raw != "" {
 					if rot, err := strconv.ParseFloat(raw, 64); err == nil {
-						rotated = true
+						res.rotated = true
 						if int(math.Round(rot))%180 != 0 {
 							w, h = h, w
 						}
 					}
 				} else if rot, ok := probeStreamDisplayRotation(ctx, inputPath, stream.Index); ok {
-					rotated = true
+					res.rotated = true
 					if rot%180 != 0 {
 						w, h = h, w
 					}
 				}
-				width, height = w, h
+				res.width, res.height = w, h
 			}
 		case "audio":
-			playable = playable && (stream.CodecName == "aac" || stream.CodecName == "mp3")
+			res.playable = res.playable && (stream.CodecName == "aac" || stream.CodecName == "mp3")
+			if stream.CodecName == "" || stream.SampleFormat == "" {
+				hasUndecodableAudio = true
+				continue
+			}
+			if bestAudio == nil ||
+				(bestAudio.Disposition.Default == 0 && stream.Disposition.Default != 0) ||
+				(bestAudio.Disposition.Default == stream.Disposition.Default && bestAudio.CodecName != "aac" && stream.CodecName == "aac") {
+				bestAudio = stream
+			}
 		}
 	}
-	return true, hasVideo, playable && hasVideo, durationMS, width, height, rotated, probe.Format.FormatName
+	res.playable = res.playable && res.hasVideo
+	if hasUndecodableAudio && videoStream != nil && bestAudio != nil {
+		res.mapArgs = []string{"-map", fmt.Sprintf("0:%d", videoStream.Index), "-map", fmt.Sprintf("0:%d", bestAudio.Index)}
+	}
+	return res
 }
